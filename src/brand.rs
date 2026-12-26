@@ -1,0 +1,46 @@
+//! olbel Desk branding, the only place to edit the name on the Rust side.
+//!
+//! It goes through the same globals as the upstream custom-client file, so upstream code that
+//! asks `is_custom_client()` already does the right thing (no update checks against rustdesk.com,
+//! app name replaced in translations). `libs/hbb_common` stays untouched.
+use hbb_common::config;
+
+/// Used in file paths, plist labels and shell scripts: letters, digits and hyphens only.
+/// Must equal PRODUCT_NAME in flutter/macos/Runner/Configs/AppInfo.xcconfig.
+pub const APP_NAME: &str = "OlbelDesk";
+/// Shown to people.
+pub const DISPLAY_NAME: &str = "olbel Desk";
+/// Must match the `com.olbel` prefix in src/platform/privileges_scripts and src/platform/macos.rs.
+pub const ORG: &str = "com.olbel";
+/// The server is not part of the source: build.rs reads it from the environment or from the
+/// untracked `brand.local.env` (see `brand.example.env`). Release builds refuse to compile
+/// without it. The key is the content of `id_ed25519.pub` on the server.
+pub const RENDEZVOUS_SERVER: &str = env!("OLBEL_SERVER");
+pub const SERVER_PUB_KEY: &str = env!("OLBEL_SERVER_PUB_KEY");
+
+#[cfg(not(debug_assertions))]
+const _: () = assert!(
+    !RENDEZVOUS_SERVER.is_empty() && !SERVER_PUB_KEY.is_empty(),
+    "set OLBEL_SERVER and OLBEL_SERVER_PUB_KEY, see brand.example.env"
+);
+
+/// Must run before anything loads `Config`: config paths are derived from ORG and APP_NAME.
+pub fn apply() {
+    *config::ORG.write().unwrap() = ORG.to_owned();
+    *config::APP_NAME.write().unwrap() = APP_NAME.to_owned();
+    *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = RENDEZVOUS_SERVER.to_owned();
+    // The open source server has no account API, so hide login, address book sync and groups.
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .insert("disable-account".to_owned(), "Y".to_owned());
+}
+
+pub fn display_name() -> String {
+    let name = crate::get_app_name();
+    if name == APP_NAME {
+        DISPLAY_NAME.to_owned()
+    } else {
+        name
+    }
+}
