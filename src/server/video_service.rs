@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -119,8 +112,8 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetchedNotifierSender = std::sync::mpsc::Sender<(i32, Option<Instant>)>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<std::sync::mpsc::Receiver<(i32, Option<Instant>)>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -203,13 +196,13 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    // Synchronous Condvar/mpsc wait avoids constructing and tearing down a Tokio runtime per frame.
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
 
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
+        let timeout_dur = Duration::from_millis(timeout_millis);
         let receiver = {
             match FRAME_FETCHED_NOTIFIERS
                 .lock()
@@ -222,29 +215,21 @@ impl VideoFrameController {
                 }
             }
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
+        let receiver_guard = receiver.lock().unwrap_or_else(|e| e.into_inner());
+        match receiver_guard.recv_timeout(timeout_dur) {
+            Err(_) => {}
+            Ok((id, instant)) => {
                 if let Some(tm) = instant {
                     log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
                 }
                 fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
             }
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
+        while let Ok((id, instant)) = receiver_guard.try_recv() {
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
             }
+            fetched_conn_ids.insert(id);
         }
     }
 }
@@ -305,8 +290,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            let (tx, rx) = std::sync::mpsc::channel();
+            (tx, Arc::new(Mutex::new(rx)))
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -1336,8 +1321,14 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
+    let encode_started = Instant::now();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
+            let encode_ms = encode_started.elapsed().as_secs_f32() * 1000.0;
+            VIDEO_QOS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_encode_ms(encode_ms);
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
@@ -1509,8 +1500,10 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let target_ratio = video_qos.ratio();
+    let rel_diff = (*ratio - target_ratio).abs() / (*ratio).max(0.1);
+    if *ratio != target_ratio && (rel_diff >= 0.03 || !video_qos.in_vbr_state()) {
+        *ratio = target_ratio;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
@@ -1658,5 +1651,63 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+}
+
+#[cfg(test)]
+mod frame_wait_bench {
+    use hbb_common::tokio;
+    use std::{
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
+
+    /// How waiting for the viewers worked upstream: a Tokio runtime for every encoded frame.
+    #[tokio::main(flavor = "current_thread")]
+    async fn wait_with_runtime(
+        rx: &Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(i32, Instant)>>>,
+    ) -> Instant {
+        let mut rx = rx.lock().await;
+        let (_, sent) = tokio::time::timeout(Duration::from_millis(1000), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sent
+    }
+
+    fn report(name: &str, mut us: Vec<f64>) {
+        us.sort_by(|a, b| a.total_cmp(b));
+        let at = |q: usize| us[(us.len() * q / 100).min(us.len() - 1)];
+        println!(
+            "FRAME_WAIT_BENCH {name}: frames={} p50_us={:.1} p95_us={:.1} max_us={:.1}",
+            us.len(),
+            at(50),
+            at(95),
+            at(100)
+        );
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release frame_wait_bench -- --ignored --nocapture"]
+    fn frame_wait_before_and_after() {
+        const FRAMES: usize = 3000;
+        // The cost of one wait whose answer is there already, thus the overhead of waiting itself.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let before = (0..FRAMES).map(|_| {
+            tx.send((1, Instant::now())).unwrap();
+            let start = Instant::now();
+            wait_with_runtime(&rx);
+            start.elapsed().as_secs_f64() * 1e6
+        });
+        report("before", before.collect());
+        let (tx, rx) = mpsc::channel();
+        let after = (0..FRAMES).map(|_| {
+            tx.send((1, Instant::now())).unwrap();
+            let start = Instant::now();
+            rx.recv_timeout(Duration::from_millis(1000)).unwrap();
+            start.elapsed().as_secs_f64() * 1e6
+        });
+        report("after", after.collect());
     }
 }

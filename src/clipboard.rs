@@ -440,7 +440,7 @@ fn decode_received_clipboards(
 }
 
 #[cfg(not(target_os = "android"))]
-fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
+fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide, source: Option<u64>) {
     let Some((multi_clipboards, _reservation)) = decode_received_clipboards(multi_clipboards)
     else {
         return;
@@ -449,6 +449,14 @@ fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
     if to_update_data.is_empty() {
         return;
     }
+    #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+    if let Some(id) = source {
+        if !crate::flutter::clipboard_session_allowed(id, true) {
+            return;
+        }
+    }
+    #[cfg(any(not(feature = "flutter"), target_os = "ios"))]
+    let _ = source;
     do_update_clipboard_(to_update_data, side);
 }
 
@@ -530,10 +538,43 @@ pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> Re
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
-    std::thread::spawn(move || {
-        update_clipboard_(multi_clipboards, side);
-    });
+struct ClipboardWrite {
+    clips: Vec<Clipboard>,
+    side: ClipboardSide,
+    source: Option<u64>,
+}
+
+#[cfg(not(target_os = "android"))]
+lazy_static::lazy_static! {
+    // Only the newest pending copy matters. Keep the network thread nonblocking.
+    static ref PENDING_COPY: crossbeam_queue::ArrayQueue<ClipboardWrite> =
+        crossbeam_queue::ArrayQueue::new(1);
+    static ref CLIPBOARD_WRITER: std::io::Result<std::thread::JoinHandle<()>> =
+        std::thread::Builder::new()
+            .name("olbel-clipboard-writer".to_owned())
+            .spawn(|| loop {
+                while let Some(write) = PENDING_COPY.pop() {
+                    update_clipboard_(write.clips, write.side, write.source);
+                }
+                std::thread::park();
+            });
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn update_clipboard(clips: Vec<Clipboard>, side: ClipboardSide) {
+    queue_clipboard(clips, side, None);
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn queue_clipboard(clips: Vec<Clipboard>, side: ClipboardSide, source: Option<u64>) {
+    match &*CLIPBOARD_WRITER {
+        Ok(worker) if !worker.is_finished() => {
+            PENDING_COPY.force_push(ClipboardWrite { clips, side, source });
+            worker.thread().unpark();
+        }
+        Ok(_) => log::debug!("Clipboard writer stopped"),
+        Err(err) => log::debug!("Clipboard writer unavailable: {err}"),
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -839,10 +880,14 @@ impl ClipboardSide {
     }
 
     fn is_owner(&self, data: &[u8]) -> bool {
-        if data.len() == 0 {
+        if data.is_empty() {
             return false;
         }
-        data[0] & 0b11 != 0
+        let mask = match self {
+            ClipboardSide::Host => 0b01,
+            ClipboardSide::Client => 0b10,
+        };
+        data[0] & mask != 0
     }
 }
 

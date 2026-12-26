@@ -5,6 +5,31 @@ import 'platform_model.dart';
 // ignore: depend_on_referenced_packages
 import 'package:collection/collection.dart';
 
+enum PeerOnlineState { unknown, online, offline }
+
+String formatLastConnected(int unixSeconds, {DateTime? now}) {
+  if (unixSeconds <= 0) return '';
+  final dt = DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000);
+  final ref = now ?? DateTime.now();
+  final diff = ref.difference(dt);
+  if (diff.isNegative || diff.inSeconds < 60) return '刚刚';
+  if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+  if (diff.inHours < 24 && dt.day == ref.day) {
+    return '${diff.inHours} 小时前';
+  }
+  final yesterday = DateTime(ref.year, ref.month, ref.day - 1);
+  if (dt.year == yesterday.year &&
+      dt.month == yesterday.month &&
+      dt.day == yesterday.day) {
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '昨天 $hh:$mm';
+  }
+  final m = dt.month.toString().padLeft(2, '0');
+  final d = dt.day.toString().padLeft(2, '0');
+  return dt.year == ref.year ? '$m-$d' : '${dt.year}-$m-$d';
+}
+
 class Peer {
   final String id;
   String hash; // personal ab hash password
@@ -17,7 +42,11 @@ class Peer {
   bool forceAlwaysRelay = false;
   String rdpPort;
   String rdpUsername;
-  bool online = false;
+  PeerOnlineState onlineState = PeerOnlineState.unknown;
+  bool get online => onlineState == PeerOnlineState.online;
+  set online(bool value) =>
+      onlineState = value ? PeerOnlineState.online : PeerOnlineState.offline;
+  int lastConnectedAt;
   String loginName; //login username
   String device_group_name;
   String note;
@@ -45,6 +74,9 @@ class Peer {
         loginName = json['loginName'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
+        lastConnectedAt = json['last_connected_at'] is int
+            ? json['last_connected_at']
+            : int.tryParse('${json['last_connected_at'] ?? 0}') ?? 0,
         sameServer = json['same_server'];
 
   Map<String, dynamic> toJson() {
@@ -63,6 +95,7 @@ class Peer {
       'loginName': loginName,
       'device_group_name': device_group_name,
       'note': note,
+      'last_connected_at': lastConnectedAt,
       'same_server': sameServer,
     };
   }
@@ -108,6 +141,7 @@ class Peer {
     required this.loginName,
     required this.device_group_name,
     required this.note,
+    this.lastConnectedAt = 0,
     this.sameServer,
   });
 
@@ -142,6 +176,7 @@ class Peer {
         rdpUsername == other.rdpUsername &&
         device_group_name == other.device_group_name &&
         loginName == other.loginName &&
+        lastConnectedAt == other.lastConnectedAt &&
         note == other.note;
   }
 
@@ -161,8 +196,9 @@ class Peer {
         loginName: other.loginName,
         device_group_name: other.device_group_name,
         note: other.note,
+        lastConnectedAt: other.lastConnectedAt,
         sameServer: other.sameServer);
-    peer.online = other.online;
+    peer.onlineState = other.onlineState;
     return peer;
   }
 }
@@ -218,27 +254,29 @@ class Peers extends ChangeNotifier {
 
   void _updateOnlineState(Map<String, dynamic> evt) {
     int changedCount = 0;
-    evt['onlines'].split(',').forEach((online) {
+    final onlines = (evt['onlines'] ?? '').toString().split(',');
+    for (final online in onlines) {
+      if (online.isEmpty) continue;
       for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online) {
-          if (!peers[i].online) {
-            changedCount += 1;
-            peers[i].online = true;
-          }
+        if (peers[i].id == online &&
+            peers[i].onlineState != PeerOnlineState.online) {
+          changedCount += 1;
+          peers[i].onlineState = PeerOnlineState.online;
         }
       }
-    });
+    }
 
-    evt['offlines'].split(',').forEach((offline) {
+    final offlines = (evt['offlines'] ?? '').toString().split(',');
+    for (final offline in offlines) {
+      if (offline.isEmpty) continue;
       for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline) {
-          if (peers[i].online) {
-            changedCount += 1;
-            peers[i].online = false;
-          }
+        if (peers[i].id == offline &&
+            peers[i].onlineState != PeerOnlineState.offline) {
+          changedCount += 1;
+          peers[i].onlineState = PeerOnlineState.offline;
         }
       }
-    });
+    }
 
     if (changedCount > 0) {
       event = UpdateEvent.online;
@@ -261,16 +299,18 @@ class Peers extends ChangeNotifier {
 
     for (var peer in peers) {
       final state = onlineStates[peer.id];
-      peer.online = state != null && state != false;
+      if (state != null) {
+        peer.onlineState = state;
+      }
     }
     event = UpdateEvent.load;
     notifyListeners();
   }
 
-  Map<String, bool> _getOnlineStates() {
-    var onlineStates = <String, bool>{};
+  Map<String, PeerOnlineState> _getOnlineStates() {
+    var onlineStates = <String, PeerOnlineState>{};
     for (var peer in peers) {
-      onlineStates[peer.id] = peer.online;
+      onlineStates[peer.id] = peer.onlineState;
     }
     return onlineStates;
   }

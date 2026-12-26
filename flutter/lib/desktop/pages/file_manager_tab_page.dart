@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -8,6 +9,9 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/desktop/widgets/close_transfers_dialog.dart';
+import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
@@ -48,7 +52,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           )) {
             return;
           }
-          tabController.closeBy(params['id']);
+          await _closeTab(params['id']);
         },
         page: FileManagerPage(
           key: ValueKey(params['id']),
@@ -73,6 +77,8 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
       if (call.method == kWindowEventNewFileTransfer) {
         final args = jsonDecode(call.arguments);
         final id = args['id'];
+        _finishInBackground?.cancel();
+        _finishInBackground = null;
         windowOnTop(windowId());
         tabController.add(TabInfo(
             key: id,
@@ -86,7 +92,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
               )) {
                 return;
               }
-              tabController.closeBy(id);
+              await _closeTab(id);
             },
             page: FileManagerPage(
               key: ValueKey(id),
@@ -149,7 +155,72 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
     return widget.params["windowId"];
   }
 
+  Timer? _finishInBackground;
+
+  @override
+  void dispose() {
+    _finishInBackground?.cancel();
+    super.dispose();
+  }
+
+  List<JobController> _controllers(Iterable<String> ids) => [
+        for (final id in ids)
+          if (Get.isRegistered<FFI>(tag: 'ft_$id'))
+            Get.find<FFI>(tag: 'ft_$id').fileModel.jobController
+      ];
+
+  Iterable<String> get _tabIds =>
+      tabController.state.value.tabs.map((t) => t.key).toList();
+
+  Future<void> _closeTab(String id) async {
+    if (await _mayClose([id], canHide: _tabIds.length == 1)) {
+      tabController.closeBy(id);
+    }
+  }
+
+  /// Asks what becomes of the running transfers. False when the window stays, or was hidden to
+  /// finish them.
+  Future<bool> _mayClose(Iterable<String> ids, {required bool canHide}) async {
+    final jobs = _controllers(ids);
+    final count = jobs.fold(0, (n, c) => n + c.activeTransfers.length);
+    if (count == 0) return true;
+    // A hidden window goes on working as long as the process does. Elsewhere, and next to the
+    // system service, the process ends with its last visible window.
+    final background = canHide &&
+        isMacOS &&
+        !bind.mainIsInstalledDaemon(prompt: false) &&
+        jobs.any((c) => c.hasRunningTransfer);
+    if (!mounted) return false;
+    final choice = await showDialog<CloseTransfers>(
+        context: context,
+        builder: (_) =>
+            CloseTransfersDialog(count: count, background: background));
+    switch (choice) {
+      case null:
+        return false;
+      case CloseTransfers.background:
+        await WindowController.fromWindowId(windowId()).hide();
+        await rustDeskWinManager
+            .call(WindowType.Main, kWindowEventHide, {'id': windowId()});
+        _finishInBackground?.cancel();
+        _finishInBackground =
+            Timer.periodic(const Duration(seconds: 1), (timer) {
+          if (_controllers(_tabIds).any((c) => c.hasRunningTransfer)) return;
+          timer.cancel();
+          _finishInBackground = null;
+          tabController.clear();
+        });
+        return false;
+      case CloseTransfers.keep:
+        return true;
+      case CloseTransfers.cancel:
+        await Future.wait(jobs.map((c) => c.cancelActiveTransfers()));
+        return true;
+    }
+  }
+
   Future<bool> handleWindowCloseButton() async {
+    if (!await _mayClose(_tabIds, canHide: true)) return false;
     final connLength = tabController.state.value.tabs.length;
     if (connLength == 1) {
       if (await desktopTryShowTabAuditDialogCloseCancelled(

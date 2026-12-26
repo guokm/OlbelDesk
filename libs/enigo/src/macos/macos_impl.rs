@@ -76,6 +76,7 @@ extern "C" {
     ) -> Boolean;
 
     fn CGEventPost(tapLocation: CGEventTapLocation, event: *mut MyCGEvent);
+    fn CGEventSetIntegerValueField(event: *mut MyCGEvent, field: u32, value: i64);
     // Actually return CFDataRef which is const here, but for coding convenience, return *mut c_void
     fn TISGetInputSourceProperty(source: TISInputSourceRef, property: *const c_void)
         -> *mut c_void;
@@ -113,6 +114,8 @@ pub struct Enigo {
     last_click_time: Option<std::time::Instant>,
     multiple_click: i64,
     mouse_event_number: i64,
+    last_mouse_pos: Option<(i32, i32, std::time::Instant)>,
+    pressed_buttons: usize,
     ignore_flags: bool,
     flags: CGEventFlags,
     char_to_vkey_map: Map<String, Map<char, CGKeyCode>>,
@@ -186,6 +189,45 @@ impl Enigo {
         }
         event.post(CGEventTapLocation::HID);
     }
+
+    fn ensure_event_source(&mut self) -> Option<CGEventSource> {
+        if self.event_source.is_none() {
+            match CGEventSource::new(CGEventSourceStateID::CombinedSessionState) {
+                Ok(src) => {
+                    log::info!("Recovered macOS CGEventSource");
+                    self.event_source = Some(src);
+                }
+                Err(_) => {
+                    log::warn!("Failed to create macOS CGEventSource; input event skipped");
+                }
+            }
+        }
+        self.event_source.clone()
+    }
+
+    /// Clears tracked pressed buttons and cached mouse coordinates on disconnect.
+    pub fn reset_mouse_state(&mut self) {
+        self.pressed_buttons = 0;
+        self.last_mouse_pos = None;
+    }
+
+    fn current_mouse_pos(&self) -> (i32, i32) {
+        if let Some((x, y, at)) = self.last_mouse_pos {
+            if at.elapsed() <= std::time::Duration::from_millis(100) {
+                return (x, y);
+            }
+        }
+        Self::mouse_location()
+    }
+
+    fn button_bit(button: &MouseButton) -> usize {
+        match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            _ => 0,
+        }
+    }
 }
 
 impl Default for Enigo {
@@ -210,6 +252,8 @@ impl Default for Enigo {
             double_click_interval,
             multiple_click: 1,
             mouse_event_number: 0,
+            last_mouse_pos: None,
+            pressed_buttons: 0,
             last_click_time: None,
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
@@ -290,7 +334,8 @@ impl MouseControllable for Enigo {
             }
         }
         self.last_click_time = Some(now);
-        let (current_x, current_y) = Self::mouse_location();
+        let (current_x, current_y) = self.current_mouse_pos();
+        self.pressed_buttons |= Self::button_bit(&button);
         let (button, event_type, btn_value) = match button {
             MouseButton::Left => (CGMouseButton::Left, CGEventType::LeftMouseDown, None),
             MouseButton::Middle => (CGMouseButton::Center, CGEventType::OtherMouseDown, None),
@@ -316,8 +361,8 @@ impl MouseControllable for Enigo {
         // so stay in 1..=i16::MAX instead of wrapping to negative numbers and 0.
         self.mouse_event_number = self.mouse_event_number % i16::MAX as i64 + 1;
         let dest = CGPoint::new(current_x as f64, current_y as f64);
-        if let Some(src) = self.event_source.as_ref() {
-            if let Ok(event) = CGEvent::new_mouse_event(src.clone(), event_type, dest, button) {
+        if let Some(src) = self.ensure_event_source() {
+            if let Ok(event) = CGEvent::new_mouse_event(src, event_type, dest, button) {
                 event.set_integer_value_field(
                     EventField::MOUSE_EVENT_NUMBER,
                     self.mouse_event_number,
@@ -338,7 +383,8 @@ impl MouseControllable for Enigo {
     }
 
     fn mouse_up(&mut self, button: MouseButton) {
-        let (current_x, current_y) = Self::mouse_location();
+        let (current_x, current_y) = self.current_mouse_pos();
+        self.pressed_buttons &= !Self::button_bit(&button);
         let (button, event_type, btn_value) = match button {
             MouseButton::Left => (CGMouseButton::Left, CGEventType::LeftMouseUp, None),
             MouseButton::Middle => (CGMouseButton::Center, CGEventType::OtherMouseUp, None),
@@ -359,8 +405,8 @@ impl MouseControllable for Enigo {
             }
         };
         let dest = CGPoint::new(current_x as f64, current_y as f64);
-        if let Some(src) = self.event_source.as_ref() {
-            if let Ok(event) = CGEvent::new_mouse_event(src.clone(), event_type, dest, button) {
+        if let Some(src) = self.ensure_event_source() {
+            if let Ok(event) = CGEvent::new_mouse_event(src, event_type, dest, button) {
                 event.set_integer_value_field(
                     EventField::MOUSE_EVENT_NUMBER,
                     self.mouse_event_number,
@@ -393,7 +439,7 @@ impl MouseControllable for Enigo {
             scroll_direction *= -1;
         }
 
-        if let Some(src) = self.event_source.as_ref() {
+        if let Some(src) = self.ensure_event_source() {
             for _ in 0..length {
                 unsafe {
                     let mouse_ev = CGEventCreateScrollWheelEvent(
@@ -404,8 +450,10 @@ impl MouseControllable for Enigo {
                         scroll_direction,
                     );
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -420,7 +468,7 @@ impl MouseControllable for Enigo {
             scroll_direction *= -1;
         }
 
-        if let Some(src) = self.event_source.as_ref() {
+        if let Some(src) = self.ensure_event_source() {
             for _ in 0..length {
                 unsafe {
                     let mouse_ev = CGEventCreateScrollWheelEvent(
@@ -430,8 +478,10 @@ impl MouseControllable for Enigo {
                         scroll_direction,
                     );
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -457,8 +507,8 @@ impl KeyboardControllable for Enigo {
         use unicode_segmentation::UnicodeSegmentation;
         let clusters = UnicodeSegmentation::graphemes(sequence, true).collect::<Vec<&str>>();
         for cluster in clusters {
-            if let Some(src) = self.event_source.as_ref() {
-                if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
+            if let Some(src) = self.ensure_event_source() {
+                if let Ok(event) = CGEvent::new_keyboard_event(src, 0, true) {
                     event.set_string(cluster);
                     self.post(event, None);
                 } else {
@@ -489,7 +539,7 @@ impl KeyboardControllable for Enigo {
             return;
         }
 
-        if let Some(src) = self.event_source.as_ref() {
+        if let Some(src) = self.ensure_event_source() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), keycode, true) {
                 self.post(event, Some(keycode));
             } else {
@@ -523,7 +573,7 @@ impl KeyboardControllable for Enigo {
         if code == u16::MAX {
             return Err("".into());
         }
-        if let Some(src) = self.event_source.as_ref() {
+        if let Some(src) = self.ensure_event_source() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, true) {
                 self.post(event, Some(code));
             }
@@ -540,7 +590,7 @@ impl KeyboardControllable for Enigo {
                 "Cannot map macOS Enigo key-up to a keycode"
             );
         }
-        if let Some(src) = self.event_source.as_ref() {
+        if let Some(src) = self.ensure_event_source() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, false) {
                 self.post(event, Some(code));
             } else {
@@ -581,7 +631,9 @@ impl Enigo {
     /// (MOUSE_EVENT_DELTA_X/Y) directly from CGEvent to calculate movementX/Y.
     /// Without setting these fields, the browser sees zero movement.
     fn mouse_move_to_impl(&mut self, x: i32, y: i32, delta: Option<(i32, i32)>) {
-        let pressed = Self::pressed_buttons();
+        self.last_mouse_pos = Some((x, y, std::time::Instant::now()));
+        // Combine tracked buttons with AppKit state so drags right after mouse_down don't race WindowServer.
+        let pressed = self.pressed_buttons | Self::pressed_buttons();
 
         // Determine event type and corresponding mouse button based on pressed buttons.
         // The CGMouseButton must match the event type for drag events.
@@ -596,10 +648,8 @@ impl Enigo {
         };
 
         let dest = CGPoint::new(x as f64, y as f64);
-        if let Some(src) = self.event_source.as_ref() {
-            if let Ok(event) =
-                CGEvent::new_mouse_event(src.clone(), event_type, dest, button)
-            {
+        if let Some(src) = self.ensure_event_source() {
+            if let Ok(event) = CGEvent::new_mouse_event(src, event_type, dest, button) {
                 // Set delta fields for relative mouse movement
                 // This is essential for Pointer Lock API in browsers
                 if let Some((dx, dy)) = delta {
@@ -810,41 +860,55 @@ impl Enigo {
         }
     }
 
-    #[inline]
-    fn mouse_scroll_impl(&mut self, length: i32, is_track_pad: bool, is_horizontal: bool) {
-        let mut scroll_direction = -1; // 1 left -1 right;
-        let mut length = length;
-
-        if length < 0 {
-            length *= -1;
-            scroll_direction *= -1;
+    /// Handle combined vertical & horizontal scrolling in a single CGEvent.
+    /// Continuous trackpad fields allow macOS apps (Safari, Finder, Xcode) to scroll smoothly.
+    pub fn mouse_scroll_xy(&mut self, x: i32, y: i32, is_track_pad: bool) {
+        if x == 0 && y == 0 {
+            return;
         }
-
-        if let Some(src) = self.event_source.as_ref() {
-            for _ in 0..length {
-                unsafe {
-                    let units = if is_track_pad {
-                        ScrollUnit::Pixel
-                    } else {
-                        ScrollUnit::Line
-                    };
-                    let mouse_ev = if is_horizontal {
-                        CGEventCreateScrollWheelEvent(
-                            &src,
-                            units,
-                            2, // CGWheelCount 1 = y 2 = xy 3 = xyz
-                            0,
-                            scroll_direction,
-                        )
-                    } else {
-                        CGEventCreateScrollWheelEvent(
-                            &src,
-                            units,
-                            1, // CGWheelCount 1 = y 2 = xy 3 = xyz
-                            scroll_direction,
-                        )
-                    };
-
+        let y_delta = y.saturating_neg();
+        let x_delta = x.saturating_neg();
+        if let Some(src) = self.ensure_event_source() {
+            unsafe {
+                let units = if is_track_pad {
+                    ScrollUnit::Pixel
+                } else {
+                    ScrollUnit::Line
+                };
+                let mouse_ev = if x_delta != 0 {
+                    CGEventCreateScrollWheelEvent(&src, units, 2, y_delta, x_delta)
+                } else {
+                    CGEventCreateScrollWheelEvent(&src, units, 1, y_delta)
+                };
+                if !mouse_ev.is_null() {
+                    if is_track_pad {
+                        const K_CG_SCROLL_WHEEL_IS_CONTINUOUS: u32 = 88;
+                        const K_CG_SCROLL_WHEEL_POINT_DELTA_AXIS1: u32 = 96;
+                        const K_CG_SCROLL_WHEEL_POINT_DELTA_AXIS2: u32 = 97;
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_IS_CONTINUOUS,
+                            1,
+                        );
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_POINT_DELTA_AXIS1,
+                            y_delta as i64,
+                        );
+                        if x_delta != 0 {
+                            CGEventSetIntegerValueField(
+                                mouse_ev,
+                                K_CG_SCROLL_WHEEL_POINT_DELTA_AXIS2,
+                                x_delta as i64,
+                            );
+                        }
+                    }
+                    // Tag scroll events so macOS Privacy Mode's HID event tap never drops them.
+                    CGEventSetIntegerValueField(
+                        mouse_ev,
+                        EventField::EVENT_SOURCE_USER_DATA,
+                        ENIGO_INPUT_EXTRA_VALUE,
+                    );
                     CGEventPost(CGEventTapLocation::HID, mouse_ev);
                     CFRelease(mouse_ev as *const std::ffi::c_void);
                 }
@@ -854,12 +918,12 @@ impl Enigo {
 
     /// handle scroll vertically
     pub fn mouse_scroll_y(&mut self, length: i32, is_track_pad: bool) {
-        self.mouse_scroll_impl(length, is_track_pad, false)
+        self.mouse_scroll_xy(0, length, is_track_pad)
     }
 
     /// handle scroll horizontally
     pub fn mouse_scroll_x(&mut self, length: i32, is_track_pad: bool) {
-        self.mouse_scroll_impl(length, is_track_pad, true)
+        self.mouse_scroll_xy(length, 0, is_track_pad)
     }
 }
 

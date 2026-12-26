@@ -15,6 +15,7 @@ import '../consts.dart';
 import '../utils/android_documents.dart';
 import 'model.dart';
 import 'platform_model.dart';
+import 'transfer_history.dart';
 
 enum SortBy {
   name,
@@ -80,7 +81,8 @@ class FileModel {
     getSessionID = () => parent.target!.sessionId;
     getDialogManager = () => parent.target?.dialogManager;
     fileFetcher = FileFetcher(getSessionID);
-    jobController = JobController(getSessionID, getDialogManager);
+    jobController = JobController(getSessionID, getDialogManager)
+      ..peerId = () => parent.target?.id ?? '';
     localController = FileController(
         isLocal: true,
         getSessionID: getSessionID,
@@ -103,6 +105,10 @@ class FileModel {
     await evtLoop.onReady();
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
+    if (isDesktop) {
+      final again = TransferHistory.takeRequest(parent.target?.id ?? '');
+      if (again != null) await jobController.repeat(again);
+    }
   }
 
   // Once per file transfer session, not in onReady, so a reconnect keeps
@@ -113,6 +119,7 @@ class FileModel {
   }
 
   Future<void> close() async {
+    jobController.recordUnfinished();
     await evtLoop.close();
     parent.target?.dialogManager.dismissAll();
     await localController.close();
@@ -188,11 +195,23 @@ class FileModel {
     // If `skip == true`, it means to skip this file without showing dialog.
     // Because `resp` may be null after the user operation or the last remembered operation,
     // and we should distinguish them.
-    final resp = overrideConfirm ??
-        (!skip
-            ? await showFileConfirmDialog(translate("Overwrite"),
-                "${evt['read_path']}", true, evt['is_identical'] == "true")
-            : null);
+    final policy = isWeb ? ConflictPolicy.ask : ConflictPolicy.load();
+    renameChosen = false;
+    final resp = switch (policy) {
+      ConflictPolicy.overwrite => true,
+      ConflictPolicy.skip => null,
+      // Renaming happened before sending. What still collides was created since.
+      _ => overrideConfirm ??
+          (!skip
+              ? await showFileConfirmDialog(translate("Overwrite"),
+                  "${evt['read_path']}", true, evt['is_identical'] == "true",
+                  canRename: jobController.canRename(id))
+              : null),
+    };
+    if (renameChosen) {
+      await jobController.sendRenamed(id, _namesInParent);
+      return;
+    }
     if (!jobController.hasTransferConflictJob(id)) {
       debugPrint("Ignore override confirm result for inactive job: $evt");
       return;
@@ -228,9 +247,15 @@ class FileModel {
   }
 
   bool fileConfirmCheckboxRemember = false;
+  bool renameChosen = false;
+
+  Future<Set<String>> _namesInParent(String dir, bool local) =>
+      localController._namesIn(
+          dir, local, (local ? localController : remoteController).directoryData());
 
   Future<bool?> showFileConfirmDialog(
-      String title, String content, bool showCheckbox, bool isIdentical) async {
+      String title, String content, bool showCheckbox, bool isIdentical,
+      {bool canRename = false}) async {
     fileConfirmCheckboxRemember = false;
     return await parent.target?.dialogManager.show<bool?>(
         (setState, Function(bool? v) close, context) {
@@ -289,6 +314,15 @@ class FileModel {
             onPressed: cancel,
             isOutline: true,
           ),
+          if (canRename)
+            dialogButton(
+              "重命名",
+              onPressed: () {
+                renameChosen = true;
+                close(null);
+              },
+              isOutline: true,
+            ),
           dialogButton(
             "Skip",
             icon: Icon(Icons.navigate_next_rounded),
@@ -296,7 +330,7 @@ class FileModel {
             isOutline: true,
           ),
           dialogButton(
-            "OK",
+            "Overwrite",
             icon: Icon(Icons.done_rounded),
             onPressed: submit,
           ),
@@ -662,6 +696,18 @@ class FileController {
     }
   }
 
+  /// What is in the target directory now, hidden files included.
+  Future<Set<String>> _namesIn(
+      String dir, bool local, DirectoryData otherSideData) async {
+    try {
+      final fd = await fileFetcher.fetchDirectory(dir, local, true);
+      return {for (final e in fd.entries) e.name};
+    } catch (e) {
+      debugPrint('Cannot list $dir: $e');
+      return {for (final e in otherSideData.directory.entries) e.name};
+    }
+  }
+
   /// sendFiles from current side (FileController.isLocal) to other side (SelectedItems).
   Future<void> sendFiles(
       SelectedItems items, DirectoryData otherSideData) async {
@@ -678,8 +724,31 @@ class FileController {
     final showHidden = _copyHidden(rootState, otherSideData.options.showHidden);
     final transferJobs = <(Entry, int)>[];
     final transferJobIds = <int>[];
+    final policy = isWeb ? ConflictPolicy.ask : ConflictPolicy.load();
+    final names = <String, String>{};
+    if (policy == ConflictPolicy.rename) {
+      final taken = await _namesIn(toPath, isRemoteToLocal, otherSideData);
+      for (final from in items.items) {
+        final name = uniqueName(from.name, taken, isDir: from.isDirectory);
+        names[from.path] = name;
+        taken.add(name);
+      }
+    }
+    String targetOf(Entry from) => PathUtil.join(
+        toPath, names[from.path] ?? from.name, isWindows);
     for (var from in items.items) {
-      final jobID = jobController.addTransferJob(from, isRemoteToLocal);
+      final dstPath = targetOf(from);
+      final jobID = jobController.addTransferJob(
+        from,
+        isRemoteToLocal,
+        toPath: dstPath,
+        showHidden: showHidden,
+        isDir: from.isDirectory,
+      );
+      final added = jobController.getJob(jobID);
+      if (added != -1) {
+        jobController.jobTable[added].targetIsWindows = isWindows;
+      }
       // Keep this check before PathUtil.join: Rust does not receive the selected
       // root separately, and Web transfers bypass Rust validation.
       if (isRemoteToLocal &&
@@ -700,13 +769,13 @@ class FileController {
           sessionId: sessionId,
           actId: jobID,
           path: from.path,
-          to: PathUtil.join(toPath, from.name, isWindows),
+          to: targetOf(from),
           fileNum: 0,
           includeHidden: showHidden,
           isRemote: isRemoteToLocal,
           isDir: from.isDirectory);
       debugPrint(
-          "path: ${from.path}, toPath: $toPath, to: ${PathUtil.join(toPath, from.name, isWindows)}");
+          "path: ${from.path}, toPath: $toPath, to: ${targetOf(from)}");
     }
 
     if (isWeb ||
@@ -718,7 +787,8 @@ class FileController {
     if (isRemoteToLocal) {
       for (final (entry, jobID) in transferJobs) {
         if (entry.isDirectory) {
-          await _downloadEmptyDirectories(entry, jobID, otherSideData);
+          await _downloadEmptyDirectories(entry, jobID, otherSideData,
+              name: names[entry.path]);
         }
       }
       return;
@@ -746,8 +816,9 @@ class FileController {
       }
 
       final dirs = paths.map((path) {
-        return PathUtil.getOtherSidePath(directory.value.path, path,
-            options.value.isWindows, toPath, isWindows);
+        // Below the target itself, which may have another name than the source.
+        return PathUtil.getOtherSidePath(item.path, path,
+            options.value.isWindows, targetOf(item), isWindows);
       });
 
       for (var dir in dirs) {
@@ -757,7 +828,8 @@ class FileController {
   }
 
   Future<void> _downloadEmptyDirectories(
-      Entry entry, int jobID, DirectoryData destination) async {
+      Entry entry, int jobID, DirectoryData destination,
+      {String? name}) async {
     try {
       List<FileDirectory> emptyDirs = const [];
       try {
@@ -769,8 +841,8 @@ class FileController {
         debugPrint('Failed to read empty directories for ${entry.path}: $err');
         showToast('Some empty directories in ${entry.name} may be missing.');
       }
-      final localRoot = PathUtil.join(destination.directory.path, entry.name,
-          destination.options.isWindows);
+      final localRoot = PathUtil.join(destination.directory.path,
+          name ?? entry.name, destination.options.isWindows);
       final paths = emptyDirs
           .map((dir) => DownloadPaths.mapDirectory(
               entry.path, dir.path, localRoot,
@@ -1155,12 +1227,24 @@ class JobController {
   }
 
   // return jobID
-  int addTransferJob(Entry from, bool isRemoteToLocal) {
+  int addTransferJob(
+    Entry from,
+    bool isRemoteToLocal, {
+    String toPath = '',
+    bool showHidden = false,
+    bool? isDir,
+  }) {
     final jobID = JobController.jobID.next();
+    final remoteVal = isRemoteToLocal ? from.path : toPath;
+    final destVal = isRemoteToLocal ? toPath : from.path;
     jobTable.add(JobProgress()
       ..type = JobType.transfer
       ..fileName = path.basename(from.path)
       ..jobName = from.path
+      ..remote = remoteVal
+      ..to = destVal
+      ..showHidden = showHidden
+      ..isDir = isDir ?? from.isDirectory
       ..totalSize = from.size
       ..state = JobState.inProgress
       ..id = jobID
@@ -1206,6 +1290,8 @@ class JobController {
         job.speed = double.parse(evt['speed']);
         job.finishedSize = int.parse(evt['finished_size']);
         job.recvJobRes = true;
+        // A report from just before the pause.
+        if (job.state == JobState.paused) job.speed = 0;
         jobTable.refresh();
       }
     } catch (e) {
@@ -1258,6 +1344,7 @@ class JobController {
       if (fileNum != null) job.fileNum = fileNum;
       if (speed != null) job.speed = speed;
       job.state = JobState.done;
+      if (job.err != 'cancel') _record(job, TransferResult.done);
     }
     jobTable.refresh();
     if (job.state == JobState.done || job.state == JobState.error) {
@@ -1292,6 +1379,11 @@ class JobController {
           job.state = JobState.done;
           job.finishedSize = job.totalSize;
         }
+        _record(
+            job,
+            err == "skipped"
+                ? TransferResult.skipped
+                : TransferResult.failed);
       } else if (job.type == JobType.deleteDir) {
         if (jobResultListener.isListening) {
           jobResultListener.complete(evt);
@@ -1344,7 +1436,144 @@ class JobController {
     jobTable.refresh();
   }
 
+  Iterable<JobProgress> get activeTransfers => jobTable.where((j) =>
+      j.type == JobType.transfer &&
+      (j.state == JobState.inProgress || j.state == JobState.paused));
+
+  bool get hasRunningTransfer =>
+      activeTransfers.any((j) => j.state == JobState.inProgress);
+
+  Future<void> cancelActiveTransfers() async {
+    for (final job in activeTransfers.toList()) {
+      job.state = JobState.done;
+      job.err = 'cancel';
+      await cancelJob(job.id);
+    }
+    jobTable.refresh();
+  }
+
+  /// Transfers the files of a finished job again, asking about conflicts like the first time.
+  Future<void> repeat(TransferRecord r) async {
+    final windows = r.download ? isWindows : r.remoteIsWindows;
+    final source = r.download ? r.remotePath : r.localPath;
+    final target = r.download ? r.localPath : r.remotePath;
+    final id = JobController.jobID.next();
+    jobTable.add(JobProgress()
+      ..type = JobType.transfer
+      ..fileName = path.basename(source)
+      ..jobName = source
+      ..remote = r.remotePath
+      ..to = r.localPath
+      ..targetIsWindows = windows
+      ..showHidden = true
+      ..isDir = r.isDir
+      ..totalSize = r.size
+      ..state = JobState.inProgress
+      ..id = id
+      ..isRemoteToLocal = r.download);
+    registerTransferConflictBatch([id]);
+    await bind.sessionSendFiles(
+        sessionId: sessionId,
+        actId: id,
+        path: source,
+        to: target,
+        fileNum: 0,
+        includeHidden: true,
+        isRemote: r.download,
+        isDir: r.isDir);
+  }
+
+  /// A single file can go under another name. Inside a folder that would break it apart.
+  bool canRename(int id) {
+    final i = getJob(id);
+    return !isWeb && i != -1 && !jobTable[i].isDir;
+  }
+
+  /// Replaces a job that waits for an answer by one with a free name.
+  Future<void> sendRenamed(int id,
+      Future<Set<String>> Function(String dir, bool local) namesIn) async {
+    final i = getJob(id);
+    if (i == -1) return;
+    final job = jobTable[i];
+    final windows = job.targetIsWindows;
+    final dir = PathUtil.dirname(job.target, windows);
+    final name = uniqueName(PathUtil.split(job.target, windows).last,
+        await namesIn(dir, job.isRemoteToLocal));
+    if (hasTransferConflictJob(id) == false || !jobTable.contains(job)) return;
+    await cancelJob(id);
+    jobTable.remove(job);
+    final target = PathUtil.join(dir, name, windows);
+    final next = JobController.jobID.next();
+    jobTable.add(JobProgress()
+      ..type = JobType.transfer
+      ..fileName = job.fileName
+      ..jobName = job.jobName
+      ..remote = job.isRemoteToLocal ? job.remote : target
+      ..to = job.isRemoteToLocal ? target : job.to
+      ..targetIsWindows = windows
+      ..showHidden = job.showHidden
+      ..totalSize = job.totalSize
+      ..state = JobState.inProgress
+      ..id = next
+      ..isRemoteToLocal = job.isRemoteToLocal);
+    registerTransferConflictBatch([next]);
+    await bind.sessionSendFiles(
+        sessionId: sessionId,
+        actId: next,
+        path: job.source,
+        to: target,
+        fileNum: 0,
+        includeHidden: job.showHidden,
+        isRemote: job.isRemoteToLocal,
+        isDir: false);
+  }
+
+  /// Stops the flow of data and keeps what has arrived.
+  Future<void> pauseJob(int id) async {
+    final i = getJob(id);
+    if (i == -1 || jobTable[i].state != JobState.inProgress) return;
+    jobTable[i]
+      ..state = JobState.paused
+      ..speed = 0;
+    jobTable.refresh();
+    await bind.sessionPauseJob(
+        sessionId: sessionId, actId: id, isRemote: jobTable[i].isRemoteToLocal);
+  }
+
+  String Function()? peerId;
+
+  /// Writes a finished transfer to the history, once.
+  void _record(JobProgress job, TransferResult result) {
+    if (isWeb || job.type != JobType.transfer || job.recorded) return;
+    job.recorded = true;
+    TransferHistory.record(TransferRecord(
+      time: DateTime.now(),
+      peerId: peerId?.call() ?? '',
+      download: job.isRemoteToLocal,
+      localPath: job.to,
+      remotePath: job.remote,
+      size: job.totalSize,
+      isDir: job.isDir,
+      remoteIsWindows:
+          job.isRemoteToLocal ? false : job.targetIsWindows,
+      result: result,
+    )).catchError((e) => debugPrint('Transfer history: $e'));
+  }
+
+  /// The window closes: what is still running will not finish.
+  void recordUnfinished() {
+    for (final job in jobTable) {
+      if (job.state == JobState.inProgress || job.state == JobState.paused) {
+        _record(job, TransferResult.unfinished);
+      }
+    }
+  }
+
   Future<void> cancelJob(int id) async {
+    final i = getJob(id);
+    if (i != -1 && jobTable[i].err == 'cancel') {
+      _record(jobTable[i], TransferResult.cancelled);
+    }
     unregisterTransferConflictJob(id);
     await bind.sessionCancelJob(sessionId: sessionId, actId: id);
   }
@@ -1370,6 +1599,7 @@ class JobController {
       job.state = JobState.done;
       job.err = "cancel";
       job.recvJobRes = true;
+      _record(job, TransferResult.cancelled);
     }
     jobTable.refresh();
     for (final id in batchJobIds) {
@@ -1455,6 +1685,55 @@ class JobController {
     } else {
       debugPrint("jobId $jobId is not exists");
     }
+  }
+
+  /// Re-enqueues a failed transfer job because Rust removes errored jobs from memory.
+  /// Peers >= 1.4.2 resume byte offsets from `.download` / `.digest` metadata automatically.
+  Future<void> retryJob(int jobId, {String peerVersion = ''}) async {
+    final jobIndex = getJob(jobId);
+    if (jobIndex == -1) return;
+    final job = jobTable[jobIndex];
+    final isRemote = job.isRemoteToLocal;
+    final srcPath = isRemote ? job.remote : job.to;
+    final dstPath = isRemote ? job.to : job.remote;
+    if (srcPath.isEmpty || dstPath.isEmpty) {
+      resumeJob(jobId);
+      return;
+    }
+    final supportsResume = versionCmp(peerVersion, '1.4.2') >= 0;
+    job.state = JobState.inProgress;
+    job.err = '';
+    job.speed = 0;
+    job.recorded = false;
+    registerTransferConflictBatch([job.id]);
+    if (supportsResume && !isWeb) {
+      await bind.sessionAddJob(
+        sessionId: sessionId,
+        isRemote: isRemote,
+        includeHidden: job.showHidden,
+        actId: job.id,
+        path: srcPath,
+        to: dstPath,
+        fileNum: job.fileNum,
+      );
+      await bind.sessionResumeJob(
+        sessionId: sessionId,
+        actId: job.id,
+        isRemote: isRemote,
+      );
+    } else {
+      await bind.sessionSendFiles(
+        sessionId: sessionId,
+        actId: job.id,
+        path: srcPath,
+        to: dstPath,
+        fileNum: job.fileNum,
+        includeHidden: job.showHidden,
+        isRemote: isRemote,
+        isDir: job.isDir,
+      );
+    }
+    jobTable.refresh();
   }
 
   void updateFolderFiles(Map<String, dynamic> evt) {
@@ -1860,8 +2139,8 @@ extension JobStateDisplay on JobState {
         return translate("Finished");
       case JobState.error:
         return translate("Error");
-      default:
-        return "";
+      case JobState.paused:
+        return '已暂停';
     }
   }
 }
@@ -1874,6 +2153,7 @@ class JobProgress {
   var recvJobRes = false;
   var id = 0;
   var fileNum = 0;
+  var isDir = false;
   var speed = 0.0;
   var finishedSize = 0;
   var totalSize = 0;
@@ -1889,10 +2169,31 @@ class JobProgress {
   var showHidden = false;
   var err = "";
   int lastTransferredSize = 0;
+  bool recorded = false;
+  bool targetIsWindows = isWindows;
 
-  double get percent =>
-      totalSize > 0 ? (finishedSize.toDouble() / totalSize) : 0.0;
+  String get source => isRemoteToLocal ? remote : to;
+  String get target => isRemoteToLocal ? to : remote;
+
+  double get percent => totalSize > 0
+      ? (finishedSize.toDouble() / totalSize).clamp(0.0, 1.0)
+      : 0.0;
   String get percentText => '${(percent * 100).toStringAsFixed(0)}%';
+
+  String get etaText {
+    if (state != JobState.inProgress || speed <= 0 || totalSize <= finishedSize) {
+      return '';
+    }
+    final remainingBytes = (totalSize - finishedSize).toDouble();
+    final secs = (remainingBytes / speed).ceil();
+    if (secs < 60) return '剩余 $secs 秒';
+    final mins = secs ~/ 60;
+    final remSecs = secs % 60;
+    if (mins < 60) return '剩余 $mins 分 $remSecs 秒';
+    final hours = mins ~/ 60;
+    final remMins = mins % 60;
+    return '剩余 $hours 小时 $remMins 分';
+  }
 
   clear() {
     type = JobType.none;
@@ -1928,18 +2229,27 @@ class JobProgress {
   }
 
   String getStatus() {
-    int handledFileCount = recvJobRes ? fileNum + 1 : fileNum;
+    var handledFileCount = recvJobRes ? fileNum + 1 : fileNum;
     if (handledFileCount >= fileCount) {
       handledFileCount = fileCount;
     }
-    if (state == JobState.done) {
+    final isCancelled = err == 'cancel';
+    final effectiveFinishedSize =
+        (state == JobState.done && !isCancelled) ? totalSize : finishedSize;
+    if (state == JobState.done && !isCancelled) {
       handledFileCount = fileCount;
-      finishedSize = totalSize;
     }
-    final filesStr = "$handledFileCount/$fileCount files";
+    final displayTotal = fileCount > 0 ? fileCount : 1;
+    final displayHandled = fileCount > 0
+        ? handledFileCount
+        : (((state == JobState.done && !isCancelled) ||
+                (totalSize > 0 && effectiveFinishedSize >= totalSize))
+            ? 1
+            : 0);
+    final filesStr = "$displayHandled/$displayTotal 个文件";
     final sizeStr = totalSize > 0 ? readableFileSize(totalSize.toDouble()) : "";
-    final sizePercentStr = totalSize > 0 && finishedSize > 0
-        ? "${readableFileSize(finishedSize.toDouble())} / ${readableFileSize(totalSize.toDouble())}"
+    final sizePercentStr = totalSize > 0 && effectiveFinishedSize > 0
+        ? "${readableFileSize(effectiveFinishedSize.toDouble())} / ${readableFileSize(totalSize.toDouble())}"
         : "";
     if (type == JobType.deleteFile) {
       return display();
@@ -2007,7 +2317,7 @@ class PathUtil {
     String path = otherRootPath;
 
     for (var name in names) {
-      path = otherPathUtil.join(path, name);
+      if (name != '.') path = otherPathUtil.join(path, name);
     }
 
     return path;

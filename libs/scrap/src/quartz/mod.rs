@@ -1,12 +1,14 @@
 pub use self::capturer::Capturer;
 pub use self::config::Config;
 pub use self::display::Display;
+pub use self::external::{external_capture, set_external_capture, ExternalCapture, ExternalCapturer, FrameCallback};
 pub use self::ffi::{CGError, PixelFormat};
 pub use self::frame::Frame;
 
 mod capturer;
 mod config;
 mod display;
+mod external;
 pub mod ffi;
 mod frame;
 

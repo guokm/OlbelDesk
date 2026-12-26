@@ -21,10 +21,12 @@ class IDTextInputFormatter extends TextInputFormatter {
       int selectionIndexFromTheRight =
           newValue.text.length - newValue.selection.extentOffset;
       String newID = formatID(newValue.text);
+      final nextOffset =
+          (newID.length - selectionIndexFromTheRight).clamp(0, newID.length);
       return TextEditingValue(
         text: newID,
         selection: TextSelection.collapsed(
-          offset: newID.length - selectionIndexFromTheRight,
+          offset: nextOffset,
         ),
         // https://github.com/flutter/flutter/issues/78066#issuecomment-797869906
         composing: newValue.composing,
@@ -39,7 +41,8 @@ class IDTextInputFormatter extends TextInputFormatter {
 final _whitespace = RegExp(r'\s');
 
 String formatID(String id) {
-  String id2 = id.replaceAll(_whitespace, '');
+  final normalized = trimID(id);
+  String id2 = normalized;
   String suffix = '';
   if (id2.endsWith(r'\r') || id2.endsWith(r'/r')) {
     suffix = id2.substring(id2.length - 2, id2.length);
@@ -61,5 +64,8 @@ String formatID(String id) {
 }
 
 String trimID(String id) {
-  return id.replaceAll(_whitespace, '');
+  final compact = id.replaceAll(_whitespace, '');
+  return RegExp(r'^\d+(?:[-–—]\d+)+$').hasMatch(compact)
+      ? compact.replaceAll(RegExp('[-–—]'), '')
+      : compact;
 }

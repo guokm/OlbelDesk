@@ -487,6 +487,9 @@ message FileTransferSendConfirmRequest {
     bool skip = 3;
     uint32 offset_blk = 4;
   }
+  // The offset when it does not fit into offset_blk. Only for peers with "offset64" in their
+  // platform_additions, others would start at offset_blk.
+  uint64 offset64 = 5;
 }
 
 message FileTransferDone {

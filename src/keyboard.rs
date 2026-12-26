@@ -1723,11 +1723,8 @@ pub mod input_source {
         }
         #[cfg(target_os = "macos")]
         if !crate::platform::macos::is_can_input_monitoring(false) {
-            log::error!("init_input_source, is_can_input_monitoring() false");
-            set_local_option(
-                CONFIG_OPTION_INPUT_SOURCE.to_string(),
-                CONFIG_INPUT_SOURCE_2.to_string(),
-            );
+            log::warn!("init_input_source: Input Monitoring not granted; using Input source 2 for this run only");
+            super::IS_RDEV_ENABLED.store(false, super::Ordering::SeqCst);
             return;
         }
         let cur_input_source = get_cur_session_input_source();

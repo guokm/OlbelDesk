@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -21,15 +22,16 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
+import '../widgets/shortcut_policy.dart';
 import '../widgets/remote_toolbar.dart';
+import '../widgets/remote_file_drop_sheet.dart';
+import '../widgets/macos_permission_panel.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
     if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
-
-final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
 
 // Used to skip session close if "move to new window" is clicked.
 final Map<String, bool> closeSessionOnDispose = {};
@@ -111,6 +113,10 @@ class _RemotePageState extends State<RemotePage>
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
   final _cursorOverImage = false.obs;
+  final _dismissedReasonKey = ''.obs;
+  final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
+  late final RemoteInlineFileTransferManager _inlineFileTransfer;
+  final _fileDropHovering = false.obs;
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
   late RxBool _remoteCursorMoved;
@@ -132,6 +138,7 @@ class _RemotePageState extends State<RemotePage>
 
   late FFI _ffi;
   Worker? _waylandKeyboardModeWorker;
+  Worker? _shortcutPolicyWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
 
@@ -152,6 +159,13 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    _inlineFileTransfer = RemoteInlineFileTransferManager(
+      remoteFfi: _ffi,
+      peerId: widget.id,
+      password: widget.password ?? '',
+      isSharedPassword: widget.isSharedPassword ?? false,
+      forceRelay: widget.forceRelay ?? false,
+    );
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -161,6 +175,7 @@ class _RemotePageState extends State<RemotePage>
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
+      _ffi.ffiModel.noteFirstFrameReceived();
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
@@ -231,6 +246,9 @@ class _RemotePageState extends State<RemotePage>
     _ffi.inputModel.onRelativeMouseModeDisabled =
         _cancelPointerLockCenterDebounceTimer;
 
+    _shortcutPolicyWorker = ever(stateGlobal.fullscreen, (_) {
+      if (mounted && _isSelectedTab) unawaited(applyShortcutPolicy(_ffi));
+    });
     _waylandKeyboardModeWorker = ever(_ffi.ffiModel.pi.isSet, (bool isSet) {
       if (isSet) {
         unawaited(_normalizeWaylandKeyboardModeIfNeeded());
@@ -501,9 +519,8 @@ class _RemotePageState extends State<RemotePage>
       // and let OS to handle events instead.
       _rawKeyFocusNode.unfocus();
     }
-    if (isLinux) {
-      // The pointer can stay over the image, so no leave replays the release
-      // of a key held when another window took the keyboard.
+    if (isDesktop) {
+      // Unconditionally release held keys on blur so Cmd/Ctrl/Shift/Alt never stay stuck.
       _ffi.inputModel.releaseHeldKeys();
     }
     stateGlobal.isFocused.value = false;
@@ -679,6 +696,7 @@ class _RemotePageState extends State<RemotePage>
     _pointerLockCenterDebounceTimer?.cancel();
     _pointerLockCenterDebounceTimer = null;
     _waylandKeyboardModeWorker?.dispose();
+    _shortcutPolicyWorker?.dispose();
     // Clear callback reference to prevent memory leaks and stale references
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
@@ -696,6 +714,7 @@ class _RemotePageState extends State<RemotePage>
     if (closeSession) {
       clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     }
+    await _inlineFileTransfer.dispose();
     await _ffi.close(closeSession: closeSession);
     _timer?.cancel();
     _ffi.dialogManager.dismissAll();
@@ -704,8 +723,12 @@ class _RemotePageState extends State<RemotePage>
           overlays: SystemUiOverlay.values);
     }
     WakelockManager.disable(_uniqueKey);
-    await Get.delete<FFI>(tag: widget.id);
-    removeSharedStates(widget.id);
+    if (Get.isRegistered<FFI>(tag: widget.id) &&
+        identical(Get.find<FFI>(tag: widget.id), _ffi)) {
+      await Get.delete<FFI>(tag: widget.id);
+      removeSharedStates(widget.id);
+    }
+    clearToolbarDockingCache(sessionId);
   }
 
   Widget emptyOverlay() => BlockableOverlay(
@@ -836,6 +859,240 @@ class _RemotePageState extends State<RemotePage>
     );
   }
 
+  bool _handleBuiltinFullscreenShortcut(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyF) return false;
+    final kb = HardwareKeyboard.instance;
+    final isMacShortcut = isMacOS &&
+        kb.isControlPressed &&
+        kb.isMetaPressed &&
+        !kb.isAltPressed &&
+        !kb.isShiftPressed;
+    final isOtherShortcut = !isMacOS &&
+        kb.isControlPressed &&
+        kb.isAltPressed &&
+        !kb.isMetaPressed &&
+        !kb.isShiftPressed;
+    if (isMacShortcut || isOtherShortcut) {
+      stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
+      return true;
+    }
+    return false;
+  }
+
+  Widget _buildCannotOperateBanner(BuildContext context) {
+    return Positioned(
+      bottom: 14,
+      left: 0,
+      right: 0,
+      child: Consumer<FfiModel>(
+        builder: (context, ffiModel, _) => Obx(() {
+          String? reasonKey;
+          String? title;
+          String? detail;
+          if (ffiModel.remoteMacLocked.value) {
+            reasonKey = 'remote_locked';
+            title = '对方电脑处于锁屏状态，暂无法操作';
+            detail = '请先在对方电脑解锁屏幕后继续远程控制。';
+          } else if (ffiModel.remoteMacNoAccessibility.value) {
+            reasonKey = 'remote_no_acc';
+            title = '对方尚未开启「辅助功能」权限，当前仅可观看';
+            detail = '请在对方 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」中勾选 olbel Desk。';
+          } else if (ffiModel.viewOnly) {
+            reasonKey = 'view_only';
+            title = '当前处于「仅观看」模式，鼠标与键盘操作已锁定';
+            detail = '如需操作对方电脑，请在顶部工具栏「更多」中关闭仅观看模式。';
+          } else if (ffiModel.pi.isSet.isTrue && !_keyboardEnabled.value) {
+            reasonKey = 'kb_disabled';
+            title = '对方暂未允许鼠标与键盘控制';
+            detail = '请联系对方确认允许控制权限，或检查对方系统权限设置。';
+          }
+          if (title == null || reasonKey == _dismissedReasonKey.value) {
+            return const SizedBox.shrink();
+          }
+          final detailText = detail ?? title;
+          final currentKey = reasonKey!;
+          return Center(
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 640),
+              margin: const EdgeInsets.symmetric(horizontal: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xE61F2937),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFF59E0B)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.warning_amber_rounded,
+                      color: Color(0xFFFBBF24), size: 17),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      title,
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 12.5),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFF93C5FD),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    onPressed: () => showCannotOperateTroubleshootingDialog(
+                      context,
+                      reasonTitle: title!,
+                      reasonDetail: detailText,
+                    ),
+                    child: const Text('排查方法', style: TextStyle(fontSize: 12)),
+                  ),
+                  IconButton(
+                    tooltip: '忽略',
+                    icon: const Icon(Icons.close,
+                        color: Colors.white70, size: 15),
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints.tightFor(width: 24, height: 24),
+                    onPressed: () => _dismissedReasonKey.value = currentKey,
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _buildConnectionStageBanner(BuildContext context) {
+    return Positioned(
+      top: 16,
+      left: 0,
+      right: 0,
+      child: Obx(() {
+        final stage = _ffi.ffiModel.connectionStage.value;
+        final hasFrame = _ffi.ffiModel.hasReceivedFirstFrame;
+        if (!hasFrame ||
+            (stage != SessionConnectionStage.networkFluctuating &&
+                stage != SessionConnectionStage.reconnecting)) {
+          return const SizedBox.shrink();
+        }
+        final isReconn = stage == SessionConnectionStage.reconnecting;
+        final sec = _ffi.ffiModel.reconnectCountdownSec.value;
+        final attempt = _ffi.ffiModel.reconnectAttemptDisplay.value;
+        final text = isReconn
+            ? '画面已暂停 · 正在重新连接'
+                '${attempt > 0 ? '（第 $attempt/${FfiModel.maxReconnectAttempts} 次' : ''}'
+                '${attempt > 0 && sec > 0 ? '，${sec}s 后重试）' : (attempt > 0 ? '）' : '')}'
+            : '网络波动 · ${_ffi.ffiModel.stageReason.value.isNotEmpty ? _ffi.ffiModel.stageReason.value : '延迟偏高'}';
+        return Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 600),
+            margin: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xEB111827),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: isReconn
+                    ? const Color(0xFFF59E0B)
+                    : const Color(0xFFFBBF24),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isReconn)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Color(0xFFFBBF24),
+                    ),
+                  )
+                else
+                  const Icon(Icons.wifi_find_rounded,
+                      size: 16, color: Color(0xFFFBBF24)),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    text,
+                    style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (isReconn) ...[
+                  const SizedBox(width: 10),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFF93C5FD),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    onPressed: () => _ffi.ffiModel
+                        .reconnect(_ffi.dialogManager, sessionId, false),
+                    child: const Text('立即重试', style: TextStyle(fontSize: 12)),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    onPressed: () => _ffi.ffiModel.cancelReconnect(),
+                    child: const Text('取消', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      }),
+    );
+  }
+
+  Widget _buildFullscreenToolbarPeek(BuildContext context) {
+    return Positioned(
+      top: 0,
+      right: 28,
+      child: Obx(() {
+        if (!widget.toolbarState.hide.value) return const SizedBox.shrink();
+        void showBar() {
+          if (widget.toolbarState.hide.value) {
+            widget.toolbarState.switchHide(sessionId);
+          }
+        }
+
+        return MouseRegion(
+          onEnter: (_) => showBar(),
+          child: Tooltip(
+            message: '移到此处或点击以显示远程工具栏',
+            child: InkWell(
+              onTap: showBar,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                decoration: const BoxDecoration(
+                  color: Color(0xCC1E293B),
+                  borderRadius:
+                      BorderRadius.vertical(bottom: Radius.circular(8)),
+                ),
+                child: const Text(
+                  '显示工具栏',
+                  style: TextStyle(color: Colors.white, fontSize: 11),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -844,13 +1101,19 @@ class _RemotePageState extends State<RemotePage>
           clientClose(sessionId, _ffi);
           return false;
         },
-        child: MultiProvider(providers: [
-          ChangeNotifierProvider.value(value: _ffi.ffiModel),
-          ChangeNotifierProvider.value(value: _ffi.imageModel),
-          ChangeNotifierProvider.value(value: _ffi.cursorModel),
-          ChangeNotifierProvider.value(value: _ffi.canvasModel),
-          ChangeNotifierProvider.value(value: _ffi.recordingModel),
-        ], child: buildBody(context)));
+        child: Focus(
+          canRequestFocus: false,
+          onKeyEvent: (_, event) => _handleBuiltinFullscreenShortcut(event)
+              ? KeyEventResult.handled
+              : KeyEventResult.ignored,
+          child: MultiProvider(providers: [
+            ChangeNotifierProvider.value(value: _ffi.ffiModel),
+            ChangeNotifierProvider.value(value: _ffi.imageModel),
+            ChangeNotifierProvider.value(value: _ffi.cursorModel),
+            ChangeNotifierProvider.value(value: _ffi.canvasModel),
+            ChangeNotifierProvider.value(value: _ffi.recordingModel),
+          ], child: buildBody(context)),
+        ));
   }
 
   void enterView(PointerEnterEvent evt) {
@@ -1024,8 +1287,72 @@ class _RemotePageState extends State<RemotePage>
         valueListenable: mcpWindowActive,
         builder: (_, active, __) =>
             active ? AgentControlBanner(ffi: _ffi) : const Offstage()));
-    return Stack(
+    paints.add(_buildCannotOperateBanner(context));
+    paints.add(_buildConnectionStageBanner(context));
+    paints.add(_buildFullscreenToolbarPeek(context));
+    paints.add(Positioned(
+      right: 16,
+      bottom: 16,
+      child: RemoteInlineTransferCard(manager: _inlineFileTransfer),
+    ));
+    final content = Stack(
       children: paints,
+    );
+    if (!isDesktop || isWeb || _ffi.connType != ConnType.defaultConn) {
+      return content;
+    }
+    return DropTarget(
+      onDragEntered: (_) => _fileDropHovering.value = true,
+      onDragExited: (_) => _fileDropHovering.value = false,
+      onDragDone: (details) {
+        _fileDropHovering.value = false;
+        if (details.files.isEmpty) return;
+        _inlineFileTransfer.handleDroppedFiles(context, details.files);
+      },
+      child: Stack(
+        children: [
+          content,
+          Obx(() => _fileDropHovering.value
+              ? IgnorePointer(
+                  child: Container(
+                    margin: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xB30F172A),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                          color: const Color(0xFF3B82F6), width: 2.5),
+                    ),
+                    child: const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.cloud_upload_outlined,
+                              size: 48, color: Colors.white),
+                          SizedBox(height: 10),
+                          Text(
+                            '松开以选择远程保存目录并发送文件',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          SizedBox(height: 4),
+                          Text(
+                            '支持多文件与文件夹，无需重新拖拽',
+                            style: TextStyle(
+                              color: Color(0xFFCBD5E1),
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              : const Offstage()),
+        ],
+      ),
     );
   }
 
@@ -1080,8 +1407,12 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
             SchedulerBinding.instance.addPostFrameCallback((_) {
               _callbackScheduled = false;
               final currentSize = _lastSize;
+              final currentDpr = _lastDevicePixelRatio;
               if (mounted && currentSize != null) {
-                widget.canvasModel.updateViewStyle();
+                widget.canvasModel.updateViewStyle(
+                  viewSize: currentSize,
+                  devicePixelRatio: currentDpr,
+                );
                 widget.inputModel.updateImageWidgetSize(currentSize);
               }
             });
@@ -1119,6 +1450,7 @@ class ImagePaint extends StatefulWidget {
 
 class _ImagePaintState extends State<ImagePaint> {
   bool _lastRemoteCursorMoved = false;
+  final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
   final _cursorDisplayScale = 1.0.obs;
 
   String get id => widget.id;
@@ -1321,7 +1653,11 @@ class _ImagePaintState extends State<ImagePaint> {
           .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay);
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
-        final sizeScale = isPeerLinux ? s / displays[i].scale : s;
+        final scaleForMacAll =
+            ffiModel.pi.platform == kPeerPlatformMacOS &&
+                curDisplay == kAllDisplayValue;
+        final sizeScale =
+            (isPeerLinux || scaleForMacAll) ? s / displays[i].scale : s;
         children.add(Positioned(
           left: (displays[i].x - rect.left) * s + offset.dx,
           top: (displays[i].y - rect.top) * s + offset.dy,
@@ -1330,8 +1666,9 @@ class _ImagePaintState extends State<ImagePaint> {
           child: _trackCursorDisplay(
             Obx(() => Texture(
                   textureId: textureId.value,
-                  filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                  filterQuality: isViewOriginal
+                      ? FilterQuality.none
+                      : FilterQuality.medium,
                 )),
             displays[i],
           ),
@@ -1488,8 +1825,7 @@ class CursorPaint extends StatelessWidget {
 
     double cx = c.x;
     double cy = c.y;
-    if (c.viewStyle.style == kRemoteViewStyleOriginal &&
-        c.scrollStyle == ScrollStyle.scrollbar) {
+    if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
       final rect = c.parent.target!.ffiModel.rect;
       if (rect == null) {
         // unreachable!

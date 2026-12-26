@@ -8,8 +8,18 @@ use hbb_common::config;
 /// Used in file paths, plist labels and shell scripts: letters, digits and hyphens only.
 /// Must equal PRODUCT_NAME in flutter/macos/Runner/Configs/AppInfo.xcconfig.
 pub const APP_NAME: &str = "OlbelDesk";
+/// Must equal PRODUCT_BUNDLE_IDENTIFIER in flutter/macos/Runner/Configs/AppInfo.xcconfig.
+#[cfg(feature = "flutter")]
+pub const BUNDLE_ID: &str = "com.olbel.desk";
+/// The version of this brand's releases: the upstream version, a dash, and our own count. Raise it
+/// for every package handed out, the update check compares it.
+#[cfg(feature = "flutter")]
+pub const RELEASE: &str = "1.5.5-4";
 /// Shown to people.
 pub const DISPLAY_NAME: &str = "olbel Desk";
+/// Shown on a controlled computer in privacy mode unless its owner sets another text.
+#[cfg(target_os = "macos")]
+pub const PRIVACY_NOTICE: &str = "此电脑正在被远程控制\n请勿操作，结束后会自动恢复";
 /// Must match the `com.olbel` prefix in src/platform/privileges_scripts and src/platform/macos.rs.
 pub const ORG: &str = "com.olbel";
 /// The server is not part of the source: build.rs reads it from the environment or from the
@@ -39,15 +49,29 @@ pub fn apply() {
         .insert("disable-account".to_owned(), "Y".to_owned());
     // Fit the remote screen into the window. At the upstream default, original size, a larger
     // screen scrolls along with the mouse, which reads as "I cannot click anything".
-    config::DEFAULT_DISPLAY_SETTINGS
+    let mut display_defaults = config::DEFAULT_DISPLAY_SETTINGS
         .write()
-        .unwrap()
-        .insert("view_style".to_owned(), "adaptive".to_owned());
-    if WEBSOCKET == "Y" {
-        let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
-        defaults.insert("allow-websocket".to_owned(), "Y".to_owned());
-        // hbb_common picks wss over ws only when the API server is https.
-        defaults.insert("api-server".to_owned(), api_placeholder());
+        .unwrap_or_else(|e| e.into_inner());
+    display_defaults.insert("view_style".to_owned(), "adaptive".to_owned());
+    // Default to scrollbar instead of scrollauto so zooming or Original mode never slides the
+    // viewport unexpectedly under the cursor while aiming to click.
+    display_defaults.insert("scroll_style".to_owned(), "scrollbar".to_owned());
+    drop(display_defaults);
+    // Our own texts are Chinese. Without this the rest follows the system and mixes in English.
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("lang".to_owned(), "zh-cn".to_owned());
+    {
+        let mut defaults = config::DEFAULT_SETTINGS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        defaults.insert("allow-multi-edge-toolbar-dock".to_owned(), "Y".to_owned());
+        if WEBSOCKET == "Y" {
+            defaults.insert("allow-websocket".to_owned(), "Y".to_owned());
+            // hbb_common picks wss over ws only when the API server is https.
+            defaults.insert("api-server".to_owned(), api_placeholder());
+        }
     }
 }
 

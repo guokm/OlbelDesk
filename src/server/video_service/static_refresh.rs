@@ -43,8 +43,10 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         (CodecFormat::H265, Nvenc) => (160, 90, 60, 30), // Original: (160, 90, 60, 30)
         (CodecFormat::H265, Qsv) => (150, 30, 30, 30), // Original: (150, 30, 30, 30)
         (CodecFormat::H265, Amf) => (200, 200, 200, 120), // Original: (580, 200, 200, 120)
-        // The capture loop already repeats ten frames to drain VideoToolbox latency.
-        (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90), // Original: (230, 90, 50, 90)
+        // The capture loop already repeats frames to drain VideoToolbox latency; keep static
+        // refinement lean so idle macOS desktops drop CPU and 443 relay bandwidth rapidly.
+        (CodecFormat::H264, VideoToolbox) => (12, 12, 8, 12),
+        (CodecFormat::H265, VideoToolbox) => (12, 12, 8, 12),
         (CodecFormat::H264, MediaCodec) => (50, 20, 20, 10),
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
         (CodecFormat::H264, _) => (90, 60, 60, 30),
@@ -107,7 +109,7 @@ impl<'a> StaticRefresh<'a> {
                 "h264_qsv" | "hevc_qsv" => HardwareBackend::Qsv,
                 "h264_amf" | "hevc_amf" => HardwareBackend::Amf,
                 "h264_vaapi" => HardwareBackend::Vaapi,
-                "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
+                "h264_videotoolbox" | "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
                 "h264_mediacodec" | "hevc_mediacodec" => HardwareBackend::MediaCodec,
                 _ => HardwareBackend::Other,
             },
@@ -739,7 +741,7 @@ mod tests {
             ("h264_vaapi", HardwareBackend::Vaapi),
             ("hevc_vaapi", HardwareBackend::Other),
             ("hevc_videotoolbox", HardwareBackend::VideoToolbox),
-            ("h264_videotoolbox", HardwareBackend::Other),
+            ("h264_videotoolbox", HardwareBackend::VideoToolbox),
             ("h264_mediacodec", HardwareBackend::MediaCodec),
             ("hevc_mediacodec", HardwareBackend::MediaCodec),
         ] {

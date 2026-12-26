@@ -830,7 +830,30 @@ def build_deb_from_folder(version, binary_folder):
     os.chdir("..")
 
 
+def brand_dart_defines():
+    """--dart-define for the promotions, from the environment or the untracked brand.local.env."""
+    names = ('OLBEL_ADS_ENABLED', 'OLBEL_ADS_CONFIG_URL', 'OLBEL_ADS_ALLOWED_HOSTS')
+    values = {}
+    if os.path.exists('brand.local.env'):
+        with open('brand.local.env', encoding='utf-8') as f:
+            for line in f:
+                key, sep, value = line.strip().partition('=')
+                if sep:
+                    values[key.strip()] = value.strip()
+    out = ''
+    for name in names:
+        value = os.environ.get(name, values.get(name, ''))
+        if not value:
+            continue
+        # The value ends up in a shell command.
+        if not re.fullmatch(r"[A-Za-z0-9:/.,_*?&=%~+-]+", value):
+            raise Exception(f'{name} has unexpected characters')
+        out += f" '--dart-define={name}={value}'"
+    return out
+
+
 def build_flutter_dmg(version, features):
+    dart_defines = brand_dart_defines()
     if not skip_cargo:
         # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
         system2(
@@ -844,7 +867,7 @@ def build_flutter_dmg(version, features):
     # FLUTTER_XCODE_* env vars are forwarded to xcodebuild as build settings.
     mac_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
     system2(
-        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
+        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release{dart_defines}')
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/OlbelDesk.app/Contents/MacOS/')
     '''
     system2(

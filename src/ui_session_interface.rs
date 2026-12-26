@@ -498,10 +498,13 @@ impl<T: InvokeUiSession> Session<T> {
             self.send(Data::Message(msg));
         }
         if value != "custom" {
+            let target_fps: i32 = match value.as_str() {
+                "low" => 60,
+                mode => crate::client::quality_preset(mode).map_or(30, |(_, fps)| fps),
+            };
             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
-            if custom_fps.unwrap_or(30) != 30 {
-                // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
+            if custom_fps.unwrap_or(30) != target_fps as usize {
+                let msg = self.lc.write().unwrap().set_custom_fps(target_fps, false);
                 self.send(Data::Message(msg));
             }
         }
@@ -704,8 +707,8 @@ impl<T: InvokeUiSession> Session<T> {
                 let ck = match ck {
                     ControlKey::Control => ControlKey::Meta,
                     ControlKey::Meta => ControlKey::Control,
-                    ControlKey::RControl => ControlKey::Meta,
-                    ControlKey::RWin => ControlKey::Control,
+                    ControlKey::RControl => ControlKey::RWin,
+                    ControlKey::RWin => ControlKey::RControl,
                     _ => ck,
                 };
                 msg.set_control_key(ck);
@@ -718,8 +721,8 @@ impl<T: InvokeUiSession> Session<T> {
                     let ck = match ck {
                         ControlKey::Control => ControlKey::Meta,
                         ControlKey::Meta => ControlKey::Control,
-                        ControlKey::RControl => ControlKey::Meta,
-                        ControlKey::RWin => ControlKey::Control,
+                        ControlKey::RControl => ControlKey::RWin,
+                        ControlKey::RWin => ControlKey::RControl,
                         _ => ck,
                     };
                     hbb_common::protobuf::EnumOrUnknown::new(ck)
@@ -737,8 +740,8 @@ impl<T: InvokeUiSession> Session<T> {
                         let key = match key {
                             rdev::Key::ControlLeft => rdev::Key::MetaLeft,
                             rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
+                            rdev::Key::ControlRight => rdev::Key::MetaRight,
+                            rdev::Key::MetaRight => rdev::Key::ControlRight,
                             _ => key,
                         };
                         rdev::win_scancode_from_key(key).unwrap_or_default()
@@ -748,8 +751,8 @@ impl<T: InvokeUiSession> Session<T> {
                         let key = match key {
                             rdev::Key::ControlLeft => rdev::Key::MetaLeft,
                             rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
+                            rdev::Key::ControlRight => rdev::Key::MetaRight,
+                            rdev::Key::MetaRight => rdev::Key::ControlRight,
                             _ => key,
                         };
                         rdev::macos_keycode_from_key(key).unwrap_or_default() as _
@@ -759,8 +762,8 @@ impl<T: InvokeUiSession> Session<T> {
                         let key = match key {
                             rdev::Key::ControlLeft => rdev::Key::MetaLeft,
                             rdev::Key::MetaLeft => rdev::Key::ControlLeft,
-                            rdev::Key::ControlRight => rdev::Key::MetaLeft,
-                            rdev::Key::MetaRight => rdev::Key::ControlLeft,
+                            rdev::Key::ControlRight => rdev::Key::MetaRight,
+                            rdev::Key::MetaRight => rdev::Key::ControlRight,
                             _ => key,
                         };
                         rdev::linux_keycode_from_key(key).unwrap_or_default()
@@ -1928,9 +1931,14 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
         if !t.from_client {
+            let unpacked = crate::server::video_qos::unpack_test_delay_telemetry(t.time);
+            let server_fps = unpacked.map(|(fps, _)| fps);
+            let encode_ms = unpacked.map(|(_, ms)| ms);
             self.update_quality_status(QualityStatus {
                 delay: Some(t.last_delay as _),
                 target_bitrate: Some(t.target_bitrate as _),
+                server_fps,
+                encode_ms,
                 ..Default::default()
             });
             handle_test_delay(t, peer).await;

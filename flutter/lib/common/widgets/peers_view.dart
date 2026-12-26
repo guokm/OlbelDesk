@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/device_book.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -62,7 +63,8 @@ RxString get peerSort {
 }
 
 // list for listener
-RxList<RxString> get obslist => [peerSearchText, peerSort].obs;
+RxList<RxString> get obslist =>
+    [peerSearchText, peerSort, DeviceBook.instance.revision].obs;
 
 final peerSearchTextController =
     TextEditingController(text: peerSearchText.value);
@@ -72,9 +74,11 @@ class _PeersView extends StatefulWidget {
   final PeerFilter? peerFilter;
   final PeerCardBuilder peerCardBuilder;
   final PeerTabIndex peerTabIndex;
+  final VoidCallback? load;
 
   const _PeersView(
       {required this.peers,
+      this.load,
       required this.peerCardBuilder,
       required this.peerTabIndex,
       this.peerFilter,
@@ -116,6 +120,8 @@ class _PeersViewState extends State<_PeersView>
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
     super.initState();
+    // Not in build: the answer rebuilds the page around this view, and so on without end.
+    widget.load?.call();
   }
 
   @override
@@ -123,6 +129,7 @@ class _PeersViewState extends State<_PeersView>
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     _exit = true;
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -130,6 +137,7 @@ class _PeersViewState extends State<_PeersView>
   void onWindowFocus() {
     _queryCount = 0;
     _isActive = true;
+    widget.load?.call();
   }
 
   @override
@@ -192,9 +200,12 @@ class _PeersViewState extends State<_PeersView>
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(
-                  Icons.sentiment_very_dissatisfied_rounded,
-                  color: Theme.of(context).tabBarTheme.labelColor,
-                  size: 40,
+                  Icons.devices_rounded,
+                  color: Theme.of(context)
+                      .tabBarTheme
+                      .labelColor
+                      ?.withOpacity(0.35),
+                  size: 44,
                 ).paddingOnly(bottom: 10),
                 Text(
                   translate(
@@ -202,7 +213,11 @@ class _PeersViewState extends State<_PeersView>
                   ),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    color: Theme.of(context).tabBarTheme.labelColor,
+                    height: 1.5,
+                    color: Theme.of(context)
+                        .tabBarTheme
+                        .labelColor
+                        ?.withOpacity(0.6),
                   ),
                 ),
               ],
@@ -231,12 +246,16 @@ class _PeersViewState extends State<_PeersView>
   Widget _buildPeersView(Peers peers) {
     final updateEvent = peers.event;
     final body = ObxValue<RxList>((filters) {
+      filters[2].value; // groups and pins
       return FutureBuilder<List<Peer>>(
         builder: (context, snapshot) {
           if (snapshot.hasData) {
             var peers = snapshot.data!;
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
+            if (peers.isEmpty) {
+              return Center(child: Text(translate('No results')));
+            }
             buildOnePeer(Peer peer, bool isPortrait) {
               final visibilityChild = VisibilityDetector(
                 key: ValueKey(_cardId(peer.id)),
@@ -298,9 +317,9 @@ class _PeersViewState extends State<_PeersView>
             }
             return child;
           } else {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
+            // The local list is there within a frame or two. A spinner would only flash up as a
+            // blue arc.
+            return const SizedBox.shrink();
           }
         },
         future: matchPeers(filters[0].value, filters[1].value, peers.peers),
@@ -360,6 +379,7 @@ class _PeersViewState extends State<_PeersView>
 
   Future<List<Peer>>? matchPeers(
       String searchText, String sortedBy, List<Peer> peers) async {
+    peers = List.of(peers);
     if (widget.peerFilter != null) {
       peers = peers.where((peer) => widget.peerFilter!(peer)).toList();
     }
@@ -387,10 +407,29 @@ class _PeersViewState extends State<_PeersView>
               p1.username.toLowerCase().compareTo(p2.username.toLowerCase()));
           break;
         case PeerSortType.status:
-          peers.sort((p1, p2) => p1.online ? -1 : 1);
+          peers.sort((p1, p2) {
+            final status = (p2.online ? 1 : 0).compareTo(p1.online ? 1 : 0);
+            return status != 0 ? status : p1.getId().compareTo(p2.getId());
+          });
           break;
       }
     }
+
+    // Editing a note or an option must not move a device up.
+    if (widget.peerTabIndex == PeerTabIndex.recent) {
+      mergeSort<Peer>(peers,
+          compare: (a, b) => b.lastConnectedAt.compareTo(a.lastConnectedAt));
+    }
+
+    // Pin favorite peers at the top of Recent list while preserving recency inside each group.
+    if (widget.peerTabIndex == PeerTabIndex.recent &&
+        gFFI.favoritePeersModel.peers.isNotEmpty) {
+      final favIds = gFFI.favoritePeersModel.peers.map((e) => e.id).toSet();
+      final favs = peers.where((p) => favIds.contains(p.id)).toList();
+      final rest = peers.where((p) => !favIds.contains(p.id)).toList();
+      peers = [...favs, ...rest];
+    }
+    peers = DeviceBook.instance.pinnedFirst(peers);
 
     searchText = searchText.trim();
     if (searchText.isEmpty) {
@@ -415,8 +454,12 @@ abstract class BasePeersView extends StatelessWidget {
   final PeerFilter? peerFilter;
   final PeerCardBuilder peerCardBuilder;
 
+  /// Asks for the peers, once when the view opens and again when the window gets the focus.
+  final VoidCallback? load;
+
   const BasePeersView({
     Key? key,
+    this.load,
     required this.peerTabIndex,
     this.peerFilter,
     required this.peerCardBuilder,
@@ -444,6 +487,7 @@ abstract class BasePeersView extends StatelessWidget {
     }
     return _PeersView(
         peers: peers,
+        load: load,
         peerFilter: peerFilter,
         peerCardBuilder: peerCardBuilder,
         peerTabIndex: peerTabIndex);
@@ -451,43 +495,38 @@ abstract class BasePeersView extends StatelessWidget {
 }
 
 class RecentPeersView extends BasePeersView {
-  RecentPeersView(
-      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
-      : super(
+  RecentPeersView({
+    Key? key,
+    EdgeInsets? menuPadding,
+    ScrollController? scrollController,
+    bool defaultFileTransfer = false,
+    PeerFilter? filter,
+  }) : super(
+          peerFilter: filter,
           key: key,
           peerTabIndex: PeerTabIndex.recent,
+          load: () => bind.mainLoadRecentPeers(),
           peerCardBuilder: (Peer peer) => RecentPeerCard(
             peer: peer,
             menuPadding: menuPadding,
+            defaultFileTransfer: defaultFileTransfer,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadRecentPeers();
-    return widget;
-  }
 }
 
 class FavoritePeersView extends BasePeersView {
   FavoritePeersView(
-      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
+      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController, PeerFilter? filter})
       : super(
           key: key,
+          peerFilter: filter,
           peerTabIndex: PeerTabIndex.fav,
+          load: () => bind.mainLoadFavPeers(),
           peerCardBuilder: (Peer peer) => FavoritePeerCard(
             peer: peer,
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadFavPeers();
-    return widget;
-  }
 }
 
 class DiscoveredPeersView extends BasePeersView {
@@ -496,19 +535,15 @@ class DiscoveredPeersView extends BasePeersView {
       : super(
           key: key,
           peerTabIndex: PeerTabIndex.lan,
+          load: () {
+            bind.mainLoadLanPeers();
+            bind.mainDiscover();
+          },
           peerCardBuilder: (Peer peer) => DiscoveredPeerCard(
             peer: peer,
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
-    return widget;
-  }
 }
 
 class AddressBookPeersView extends BasePeersView {

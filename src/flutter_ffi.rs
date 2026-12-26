@@ -1122,6 +1122,45 @@ pub fn session_add_job(
     }
 }
 
+/// Sends the clipboard of this computer now, whatever changed or not. Returns "sent", "empty",
+/// "not-allowed" or "error".
+pub fn session_send_clipboard(session_id: SessionID) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+            return "error".to_owned();
+        };
+        let source = session.lc.read().unwrap().session_id;
+        if !session.is_text_clipboard_required()
+            || !crate::flutter::clipboard_session_allowed(source, false)
+        {
+            return "not-allowed".to_owned();
+        }
+        let mut ctx = match crate::clipboard::ClipboardContext::new() {
+            Ok(ctx) => Some(ctx),
+            Err(_) => return "error".to_owned(),
+        };
+        let side = crate::clipboard::ClipboardSide::Client;
+        return match crate::clipboard::check_clipboard(&mut ctx, side, true) {
+            Some(msg) => {
+                use crate::client::Interface as _;
+                session.send(crate::client::Data::Message(msg));
+                "sent"
+            }
+            None => "empty",
+        }
+        .to_owned();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return "not-allowed".to_owned();
+}
+
+pub fn session_pause_job(session_id: SessionID, act_id: i32, is_remote: bool) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.pause_job(act_id, is_remote);
+    }
+}
+
 pub fn session_resume_job(session_id: SessionID, act_id: i32, is_remote: bool) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.resume_job(act_id, is_remote);
@@ -1715,7 +1754,10 @@ fn load_recent_peers(
     let mut peers_next = PeerConfig::batch_peers(vec_id_modified_time_path, from, to);
     // There may be less peers than the batch size.
     // But no need to consider this case, because it is a rare case.
-    let peers = peers_next.0.drain(..).map(|(id, _, p)| peer_to_map(id, p));
+    let peers = peers_next
+        .0
+        .drain(..)
+        .map(|(id, mtime, p)| ui_interface::peer_to_map_with_time(id, p, Some(mtime)));
     all_peers.extend(peers);
     peers_next.1
 }
@@ -1823,7 +1865,14 @@ pub fn main_load_fav_peers() {
         recent.append(&mut lan);
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
-            .map(|(id, _, p)| peer_to_map(id, p))
+            .map(|(id, mtime, p)| {
+                let ts = if mtime == SystemTime::UNIX_EPOCH {
+                    None
+                } else {
+                    Some(mtime)
+                };
+                ui_interface::peer_to_map_with_time(id, p, ts)
+            })
             .collect();
 
         push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or("".to_owned()));
@@ -3051,6 +3100,25 @@ pub fn main_get_common(key: String) -> String {
         };
         #[cfg(not(target_os = "linux"))]
         return String::new();
+    } else if key == "olbel-release" {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        return serde_json::json!({
+            "version": crate::brand::RELEASE,
+            "can_update": crate::brand_update::is_configured(),
+        })
+        .to_string();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return String::new();
+    } else if key == "olbel-connections" {
+        // Live state of this process and of the server process, which may be the same one.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        return serde_json::json!({
+            "outgoing": flutter::sessions::count(),
+            "incoming": crate::ipc::incoming_connection_count().ok(),
+        })
+        .to_string();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return String::new();
     } else if key == "permanent-password-set" {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
@@ -3123,6 +3191,20 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if _key == "olbel-update" {
+        crate::brand_update::run(&_value);
+        return;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if _key == "olbel-close-incoming" {
+        hbb_common::allow_err!(crate::ipc::close_incoming_connections());
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if _key == "preview-privacy-notice" {
+        crate::privacy_mode::macos::preview_notice(&_value);
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

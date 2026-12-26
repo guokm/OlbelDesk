@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -9,6 +8,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/error_translator.dart';
+import 'package:flutter_hbb/models/device_book.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
@@ -237,11 +238,11 @@ class ColorThemeExtension extends ThemeExtension<ColorThemeExtension> {
       highlight: Color.lerp(highlight, other.highlight, t),
       drag_indicator: Color.lerp(drag_indicator, other.drag_indicator, t),
       shadow: Color.lerp(shadow, other.shadow, t),
-      errorBannerBg: Color.lerp(shadow, other.errorBannerBg, t),
-      me: Color.lerp(shadow, other.me, t),
-      toastBg: Color.lerp(shadow, other.toastBg, t),
-      toastText: Color.lerp(shadow, other.toastText, t),
-      divider: Color.lerp(shadow, other.divider, t),
+      errorBannerBg: Color.lerp(errorBannerBg, other.errorBannerBg, t),
+      me: Color.lerp(me, other.me, t),
+      toastBg: Color.lerp(toastBg, other.toastBg, t),
+      toastText: Color.lerp(toastText, other.toastText, t),
+      divider: Color.lerp(divider, other.divider, t),
     );
   }
 }
@@ -249,18 +250,23 @@ class ColorThemeExtension extends ThemeExtension<ColorThemeExtension> {
 class MyTheme {
   MyTheme._();
 
-  static const Color grayBg = Color(0xFFEFEFF2);
-  static const Color accent = Color(0xFF0071FF);
-  static const Color accent50 = Color(0x770071FF);
-  static const Color accent80 = Color(0xAA0071FF);
-  static const Color canvasColor = Color(0xFF212121);
-  static const Color border = Color(0xFFCCCCCC);
-  static const Color idColor = Color(0xFF00B6F0);
-  static const Color darkGray = Color.fromARGB(255, 148, 148, 148);
-  static const Color cmIdColor = Color(0xFF21790B);
+  // olbel Desk: refined brand blue palette for light & dark desktop themes.
+  static const Color ink = Color(0xFF111827);
+  static const Color gold = Color(0xFF3B82F6);
+  static const Color line = Color(0xFFE5E9F0);
+  static const Color grayBg = Color(0xFFF6F8FB);
+  static const Color accent = Color(0xFF2563EB);
+  static const Color accentHover = Color(0xFF1D4ED8);
+  static const Color accent50 = Color(0x802563EB);
+  static const Color accent80 = Color(0xCC2563EB);
+  static const Color canvasColor = Color(0xFF13161C);
+  static const Color border = Color(0xFFD7DEE8);
+  static const Color idColor = Color(0xFF2563EB);
+  static const Color darkGray = Color.fromARGB(255, 148, 163, 184);
+  static const Color cmIdColor = Color(0xFF15803D);
   static const Color dark = Colors.black87;
-  static const Color button = Color(0xFF2C8CFF);
-  static const Color hoverBorder = Color(0xFF999999);
+  static const Color button = accent;
+  static const Color hoverBorder = Color(0xFF94A3B8);
 
   // ListTile
   static const ListTileThemeData listTileTheme = ListTileThemeData(
@@ -374,19 +380,20 @@ class MyTheme {
     // https://stackoverflow.com/questions/77537315/after-upgrading-to-flutter-3-16-the-app-bar-background-color-button-size-and
     useMaterial3: false,
     brightness: Brightness.light,
-    hoverColor: Color.fromARGB(255, 224, 224, 224),
+    hoverColor: Color(0xFFEFF4FF),
     scaffoldBackgroundColor: Colors.white,
     dialogBackgroundColor: Colors.white,
     appBarTheme: AppBarTheme(
       shadowColor: Colors.transparent,
     ),
-    dialogTheme: DialogTheme(
-      elevation: 15,
+    dialogTheme: DialogThemeData(
+      backgroundColor: Colors.white,
+      elevation: 12,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18.0),
+        borderRadius: BorderRadius.circular(14.0),
         side: BorderSide(
           width: 1,
-          color: grayBg,
+          color: line,
         ),
       ),
     ),
@@ -411,7 +418,7 @@ class MyTheme {
     cardColor: grayBg,
     hintColor: Color(0xFFAAAAAA),
     visualDensity: VisualDensity.adaptivePlatformDensity,
-    tabBarTheme: const TabBarTheme(
+    tabBarTheme: const TabBarThemeData(
       labelColor: Colors.black87,
     ),
     tooltipTheme: tooltipTheme(),
@@ -430,18 +437,21 @@ class MyTheme {
         : mobileTextButtonTheme,
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        backgroundColor: MyTheme.accent,
+        backgroundColor: accent,
+        foregroundColor: Colors.white,
+        elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
+          borderRadius: BorderRadius.circular(10.0),
         ),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        backgroundColor: grayBg,
-        foregroundColor: Colors.black87,
+        backgroundColor: Colors.white,
+        foregroundColor: Color(0xFF1E293B),
+        side: BorderSide(color: line, width: 1),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
+          borderRadius: BorderRadius.circular(10.0),
         ),
       ),
     ),
@@ -453,7 +463,7 @@ class MyTheme {
         style:
             MenuStyle(backgroundColor: MaterialStatePropertyAll(Colors.white))),
     colorScheme: ColorScheme.light(
-        primary: Colors.blue, secondary: accent, background: grayBg),
+        primary: accent, secondary: accent, background: grayBg),
     popupMenuTheme: PopupMenuThemeData(
         color: Colors.white,
         shape: RoundedRectangleBorder(
@@ -472,26 +482,27 @@ class MyTheme {
   static ThemeData darkTheme = ThemeData(
     useMaterial3: false,
     brightness: Brightness.dark,
-    hoverColor: Color.fromARGB(255, 45, 46, 53),
-    scaffoldBackgroundColor: Color(0xFF18191E),
-    dialogBackgroundColor: Color(0xFF18191E),
+    hoverColor: Color(0xFF252B36),
+    scaffoldBackgroundColor: Color(0xFF13161C),
+    dialogBackgroundColor: Color(0xFF1B1F27),
     appBarTheme: AppBarTheme(
       shadowColor: Colors.transparent,
     ),
-    dialogTheme: DialogTheme(
-      elevation: 15,
+    dialogTheme: DialogThemeData(
+      backgroundColor: Color(0xFF1B1F27),
+      elevation: 12,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18.0),
+        borderRadius: BorderRadius.circular(14.0),
         side: BorderSide(
           width: 1,
-          color: Color(0xFF24252B),
+          color: Color(0xFF2B313D),
         ),
       ),
     ),
     scrollbarTheme: scrollbarThemeDark,
     inputDecorationTheme: (isDesktop || isWebDesktop)
         ? InputDecorationTheme(
-            fillColor: Color(0xFF24252B),
+            fillColor: Color(0xFF1B1F27),
             filled: true,
             isDense: true,
             border: OutlineInputBorder(
@@ -510,9 +521,9 @@ class MyTheme {
         color: accent80,
       ),
     ),
-    cardColor: Color(0xFF24252B),
+    cardColor: Color(0xFF1B1F27),
     visualDensity: VisualDensity.adaptivePlatformDensity,
-    tabBarTheme: const TabBarTheme(
+    tabBarTheme: const TabBarThemeData(
       labelColor: Colors.white70,
     ),
     tooltipTheme: tooltipTheme(),
@@ -533,23 +544,24 @@ class MyTheme {
         : mobileTextButtonTheme,
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        backgroundColor: MyTheme.accent,
+        backgroundColor: Color(0xFF3B82F6),
         foregroundColor: Colors.white,
-        disabledForegroundColor: Colors.white70,
-        disabledBackgroundColor: Colors.white10,
+        elevation: 0,
+        disabledForegroundColor: Colors.white54,
+        disabledBackgroundColor: Colors.white12,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
+          borderRadius: BorderRadius.circular(10.0),
         ),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        backgroundColor: Color(0xFF24252B),
-        side: BorderSide(color: Colors.white12, width: 0.5),
-        disabledForegroundColor: Colors.white70,
-        foregroundColor: Colors.white70,
+        backgroundColor: Color(0xFF1B1F27),
+        side: BorderSide(color: Color(0xFF2B313D), width: 1),
+        disabledForegroundColor: Colors.white54,
+        foregroundColor: Colors.white.withOpacity(0.88),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
+          borderRadius: BorderRadius.circular(10.0),
         ),
       ),
     ),
@@ -561,8 +573,8 @@ class MyTheme {
         style: MenuStyle(
             backgroundColor: MaterialStatePropertyAll(Color(0xFF121212)))),
     colorScheme: ColorScheme.dark(
-      primary: Colors.blue,
-      secondary: accent,
+      primary: gold,
+      secondary: gold,
       background: Color(0xFF24252B),
     ),
     popupMenuTheme: PopupMenuThemeData(
@@ -738,6 +750,9 @@ Future<void> windowOnTop(int? id) async {
   print("Bring window '$id' on top");
   if (id == null) {
     // main window
+    if (isMacOS && desktopType == DesktopType.main) {
+      await RdPlatformChannel.instance.leaveBackground();
+    }
     if (stateGlobal.isMinimized) {
       await windowManager.restore();
     }
@@ -1180,9 +1195,14 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     String link, OverlayDialogManager dialogManager,
     {bool? hasCancel,
     ReconnectHandle? reconnect,
-    int? reconnectTimeout,
+    RxInt? reconnectCountdown,
     VoidCallback? onSubmit,
-    int? submitTimeout}) {
+    VoidCallback? onCancelReconnect,
+    int? submitTimeout,
+    String peerId = '',
+    String transport = '未知',
+    String platform = '未知',
+    String appVersion = ''}) {
   dialogManager.dismissAll();
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
@@ -1229,6 +1249,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   List<Widget> buttons = [];
   bool hasOk = false;
   submit() {
+    onCancelReconnect?.call();
     dialogManager.dismissAll();
     if (onSubmit != null) {
       onSubmit.call();
@@ -1241,6 +1262,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
 
   cancel() {
+    onCancelReconnect?.call();
     dialogManager.dismissAll();
   }
 
@@ -1279,23 +1301,70 @@ void msgBox(SessionID sessionId, String type, String title, String text,
           dialogManager.dismissAll();
         }));
   }
+  final isConnErr =
+      type.contains("error") && (title == "Connection Error" || title == "Login Error");
+  final friendly = isConnErr
+      ? ErrorTranslator.translateConnectionError(
+          title: title,
+          text: text,
+          peerId: peerId,
+          transport: transport,
+          platform: platform,
+          appVersion: appVersion,
+        )
+      : null;
+  final autoRetryActive = true.obs;
   if (reconnect != null &&
       title == "Connection Error" &&
-      reconnectTimeout != null) {
-    // `enabled` is used to disable the dialog button once the button is clicked.
+      reconnectCountdown != null) {
     final enabled = true.obs;
-    final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
-          second: reconnectTimeout,
-          onPressed: enabled.isTrue
-              ? () {
-                  // Disable the button
-                  enabled.value = false;
-                  reconnect(dialogManager, sessionId, false);
-                }
-              : null,
-        ));
+    final button = Obx(() => autoRetryActive.isTrue
+        ? dialogButton(
+            "${translate('Reconnect')} (${reconnectCountdown.value}s)",
+            isOutline: true,
+            onPressed: enabled.isTrue
+                ? () {
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null,
+          )
+        : dialogButton(
+            'Retry',
+            onPressed: enabled.isTrue
+                ? () {
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null,
+          ));
     buttons.insert(0, button);
+    buttons.insert(
+      0,
+      Obx(() => autoRetryActive.isTrue
+          ? dialogButton(
+              '取消重连',
+              isOutline: true,
+              onPressed: () {
+                autoRetryActive.value = false;
+                onCancelReconnect?.call();
+              },
+            )
+          : const Offstage()),
+    );
+  }
+  if (friendly != null) {
+    buttons.insert(
+      0,
+      dialogButton(
+        '复制诊断信息',
+        isOutline: true,
+        onPressed: () {
+          Clipboard.setData(ClipboardData(text: friendly.diagnosticSummary));
+          showToast('已复制诊断信息');
+        },
+      ),
+    );
   }
   if (link.isNotEmpty) {
     buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));
@@ -1303,7 +1372,11 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   dialogManager.show(
     (setState, close, context) => CustomAlertDialog(
       title: null,
-      content: SelectionArea(child: msgboxContent(type, title, text)),
+      content: SelectionArea(
+        child: friendly != null
+            ? _friendlyErrorContent(type, friendly)
+            : msgboxContent(type, title, text),
+      ),
       actions: buttons,
       onSubmit: hasOk ? submit : null,
       onCancel: hasCancel == true ? cancel : null,
@@ -1348,6 +1421,99 @@ Widget msgboxIcon(String type) {
   }
 
   return Offstage();
+}
+
+Widget _friendlyErrorContent(String type, FriendlyConnectionError err) {
+  return _FriendlyErrorContentWidget(type: type, err: err);
+}
+
+class _FriendlyErrorContentWidget extends StatefulWidget {
+  final String type;
+  final FriendlyConnectionError err;
+
+  const _FriendlyErrorContentWidget({
+    required this.type,
+    required this.err,
+  });
+
+  @override
+  State<_FriendlyErrorContentWidget> createState() =>
+      _FriendlyErrorContentWidgetState();
+}
+
+class _FriendlyErrorContentWidgetState
+    extends State<_FriendlyErrorContentWidget> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final linkColor = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF60A5FA)
+        : MyTheme.accent;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        msgboxIcon(widget.type),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(widget.err.title,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              Text(widget.err.message,
+                  style: const TextStyle(fontSize: 14, height: 1.45)),
+              const SizedBox(height: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  InkWell(
+                    onTap: () => setState(() => _expanded = !_expanded),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _expanded ? '收起解决方法' : '查看解决方法',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: linkColor,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        Icon(
+                          _expanded
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 16,
+                          color: linkColor,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_expanded) ...[
+                    const SizedBox(height: 6),
+                    ...widget.err.suggestions.map((s) => Padding(
+                          padding: const EdgeInsets.only(bottom: 3),
+                          child: Text('• $s',
+                              style: const TextStyle(
+                                  fontSize: 12.5, height: 1.4)),
+                        )),
+                    const SizedBox(height: 4),
+                    Text(
+                      '原始信息: ${widget.err.rawError}',
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    ).marginOnly(bottom: 10);
+  }
 }
 
 // title should be null
@@ -1686,6 +1852,14 @@ Future<bool> matchPeer(
   if (peer.id.toLowerCase().contains(searchText)) {
     return true;
   }
+  final normalizedSearch = searchText.replaceAll(RegExp(r'[\s\-]'), '');
+  if (normalizedSearch.isNotEmpty &&
+      peer.id
+          .replaceAll(RegExp(r'[\s\-]'), '')
+          .toLowerCase()
+          .contains(normalizedSearch)) {
+    return true;
+  }
   if (peer.hostname.toLowerCase().contains(searchText) ||
       peer.username.toLowerCase().contains(searchText)) {
     return true;
@@ -1693,8 +1867,13 @@ Future<bool> matchPeer(
   if (peer.alias.toLowerCase().contains(searchText)) {
     return true;
   }
-  if (peerTabShowNote(peerTabIndex) &&
-      peer.note.toLowerCase().contains(searchText)) {
+  if (peer.note.toLowerCase().contains(searchText)) {
+    return true;
+  }
+  if (DeviceBook.instance
+      .groupOf(peer.id)
+      .toLowerCase()
+      .contains(searchText)) {
     return true;
   }
   return false;
@@ -2888,6 +3067,14 @@ Future<void> onActiveWindowChanged() async {
   print(
       "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
   if (rustDeskWinManager.getActiveWindows().isEmpty) {
+    // With the system service, a process of its own keeps this computer reachable and shows the
+    // menu bar icon. Without it that is up to this process, so it stays.
+    if (isMacOS &&
+        !bind.isIncomingOnly() &&
+        !bind.mainIsInstalledDaemon(prompt: false)) {
+      await RdPlatformChannel.instance.enterBackground();
+      return;
+    }
     // close all sub windows
     try {
       if (isLinux) {
@@ -2921,8 +3108,12 @@ Future<void> onActiveWindowChanged() async {
         // embedder.cc (2672): 'FlutterEngineSendPlatformMessage' returned 'kInvalidArguments'. Invalid engine handle.
         // 2024-11-11 11:41:11.565 RustDesk[90272:2567686] Failed to send message to Flutter engine on channel 'flutter/lifecycle' (2).
         // ```
-        periodic_immediate(
-            Duration(milliseconds: 30), RdPlatformChannel.instance.terminate);
+        var attempts = 0;
+        Timer.periodic(const Duration(milliseconds: 50), (timer) async {
+          attempts++;
+          if (attempts >= 5) timer.cancel();
+          await RdPlatformChannel.instance.terminate();
+        });
       }
     }
   }
@@ -3959,23 +4150,26 @@ Widget buildPresetPasswordWarningMobile() {
   }
 }
 
-Widget buildPresetPasswordWarning() {
-  return FutureBuilder<bool>(
-    future: bind.isPresetPassword(),
-    builder: (BuildContext context, AsyncSnapshot<bool> snapshot) {
-      if (snapshot.connectionState == ConnectionState.waiting) {
-        return CircularProgressIndicator(); // Show a loading spinner while waiting for the Future to complete
-      } else if (snapshot.hasError) {
-        return Text(
-            'Error: ${snapshot.error}'); // Show an error message if the Future completed with an error
-      } else if (snapshot.hasData && snapshot.data == true) {
-        return _buildPresetPasswordWarning();
-      } else {
-        return SizedBox
-            .shrink(); // Show nothing if the Future completed with false or null
-      }
-    },
-  );
+Widget buildPresetPasswordWarning() => const _PresetPasswordCheck();
+
+/// Asks once, not with every rebuild, and shows nothing while it waits: a spinner here got stretched
+/// over the whole width of the home page.
+class _PresetPasswordCheck extends StatefulWidget {
+  const _PresetPasswordCheck();
+
+  @override
+  State<_PresetPasswordCheck> createState() => _PresetPasswordCheckState();
+}
+
+class _PresetPasswordCheckState extends State<_PresetPasswordCheck> {
+  late final Future<bool> _isPreset = bind.isPresetPassword();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<bool>(
+      future: _isPreset,
+      builder: (context, snapshot) => snapshot.data == true
+          ? _buildPresetPasswordWarning()
+          : const SizedBox.shrink());
 }
 
 // https://github.com/leanflutter/window_manager/blob/87dd7a50b4cb47a375b9fc697f05e56eea0a2ab3/lib/src/widgets/virtual_window_frame.dart#L44

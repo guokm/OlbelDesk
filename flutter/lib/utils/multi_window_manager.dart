@@ -52,6 +52,15 @@ class MultiWindowCallResult {
 /// Window Manager
 /// mainly use it in `Main Window`
 /// use it in sub window is not recommended
+/// Runs [work] unless one with the same [key] is still running, whose result is returned then.
+Future<T> joinRunning<T>(
+    Map<String, Future<T>> running, String key, Future<T> Function() work) {
+  return running[key] ??= work().whenComplete(() {
+    // No arrow: it would return the removed future, and that one would wait for itself.
+    running.remove(key);
+  });
+}
+
 class RustDeskMultiWindowManager {
   RustDeskMultiWindowManager._();
 
@@ -219,7 +228,51 @@ class RustDeskMultiWindowManager {
     }
   }
 
+  final _opening = <String, Future<MultiWindowCallResult>>{};
+
+  /// Opens a session, or brings up the one there is. A window takes a moment to appear, so further
+  /// clicks meanwhile join the first one instead of opening windows of their own.
   Future<MultiWindowCallResult> newSession(
+    WindowType type,
+    String methodName,
+    String remoteId,
+    List<int> windows, {
+    String? password,
+    String loginMethod = '',
+    bool? forceRelay,
+    String? switchUuid,
+    bool? isRDP,
+    bool? isSharedPassword,
+    String? connToken,
+    String? sessionId,
+  }) {
+    // Port forwards and terminals may well be wanted twice.
+    if (type != WindowType.RemoteDesktop && type != WindowType.FileTransfer) {
+      return _openSession(type, methodName, remoteId, windows,
+          password: password,
+          loginMethod: loginMethod,
+          forceRelay: forceRelay,
+          switchUuid: switchUuid,
+          isRDP: isRDP,
+          isSharedPassword: isSharedPassword,
+          connToken: connToken,
+          sessionId: sessionId);
+    }
+    return joinRunning(
+        _opening,
+        '$type $remoteId',
+        () => _openSession(type, methodName, remoteId, windows,
+            password: password,
+            loginMethod: loginMethod,
+            forceRelay: forceRelay,
+            switchUuid: switchUuid,
+            isRDP: isRDP,
+            isSharedPassword: isSharedPassword,
+            connToken: connToken,
+            sessionId: sessionId));
+  }
+
+  Future<MultiWindowCallResult> _openSession(
     WindowType type,
     String methodName,
     String remoteId,

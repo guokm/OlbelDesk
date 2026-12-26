@@ -13,9 +13,14 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/ad_banner.dart';
+import 'package:flutter_hbb/desktop/widgets/ad_common.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/desktop/widgets/macos_permission_panel.dart';
+import 'package:flutter_hbb/desktop/widgets/update_card.dart';
 import 'package:flutter_hbb/mcp/mcp_manager.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
+import 'package:flutter_hbb/models/ad_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -610,6 +615,16 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
+      // Only in builds that can show any.
+      if (adService != null)
+        _OptionCheckBox(
+          context,
+          '显示推广内容',
+          kOptionShowPromotions,
+          isServer: false,
+          optGetter: () => promotionsWanted,
+          optSetter: (_, v) => setPromotionsWanted(v),
+        ),
       if (!isWeb && !bind.isCustomClient())
         _OptionCheckBox(
           context,
@@ -1076,6 +1091,14 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               child: Column(children: [
                 permissions(context),
                 password(context),
+                if (isMacOS)
+                  _Card(
+                    title: '系统权限检测',
+                    children: const [
+                      MacOSPermissionPanel(showTroubleshooting: true),
+                    ],
+                  ),
+                if (isMacOS) privacyNotice(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())
                   _Card(title: 'ID', children: [changeId()]),
@@ -1486,6 +1509,78 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             if (usePassword) radios[2],
           ]);
         })));
+  }
+
+  late final _noticeController = TextEditingController(
+      text: bind.mainGetOptionSync(key: kOptionPrivacyNoticeText));
+
+  /// What this computer's screens show while someone controls it remotely.
+  Widget privacyNotice(BuildContext context) {
+    final enabled = !locked;
+    return _Card(title: 'Lock this screen during remote control', children: [
+      _OptionCheckBox(context, 'Lock and show the text below when connected',
+          kOptionAutoPrivacyNotice,
+          enabled: enabled),
+      Padding(
+        padding:
+            const EdgeInsets.only(left: _kCheckBoxLeftMargin + 5, right: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _noticeController,
+              enabled: enabled,
+              minLines: 2,
+              maxLines: 4,
+              maxLength: 200,
+              decoration: InputDecoration(
+                hintText: translate('privacy-notice-default'),
+                counterText: '',
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              ),
+            ).workaroundFreezeLinuxMint(),
+            const SizedBox(height: 10),
+            Row(children: [
+              ElevatedButton(
+                onPressed: enabled
+                    ? () async {
+                        await bind.mainSetOption(
+                            key: kOptionPrivacyNoticeText,
+                            value: _noticeController.text.trim());
+                        showToast(translate('Successful'));
+                      }
+                    : null,
+                child: Text(translate('Save')),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton(
+                onPressed: () => bind.mainSetCommon(
+                    key: 'preview-privacy-notice',
+                    value: _noticeController.text),
+                child: Text(translate('Preview for 3 seconds')),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Text(
+              translate('privacy-notice-tip'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.color
+                      ?.withOpacity(0.6)),
+            ),
+          ],
+        ),
+      ),
+    ]);
+  }
+
+  @override
+  void dispose() {
+    _noticeController.dispose();
+    super.dispose();
   }
 
   Widget more(BuildContext context) {
@@ -2682,8 +2777,9 @@ class _AboutState extends State<_About> {
               const SizedBox(
                 height: 8.0,
               ),
+              if (isDesktop) const UpdateCard().marginOnly(bottom: 8),
               SelectionArea(
-                  child: Text('${translate('Version')}: $version')
+                  child: Text('内核版本：$version')
                       .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text('${translate('Build Date')}: $buildDate')
@@ -2711,6 +2807,9 @@ class _AboutState extends State<_About> {
                     'Source code (AGPL-3.0)',
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              const AdBanner(
+                  placement: AdPlacement.about,
+                  margin: EdgeInsets.symmetric(vertical: 8)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF0B0D12)),
                 padding:

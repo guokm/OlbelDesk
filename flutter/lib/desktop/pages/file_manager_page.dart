@@ -25,6 +25,7 @@ import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../models/transfer_history.dart';
 import '../widgets/popup_menu.dart';
 
 /// status of location bar
@@ -85,7 +86,8 @@ class _FileManagerPageState extends State<FileManagerPage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
   final _mouseFocusScope = Rx<MouseFocusScope>(MouseFocusScope.none);
 
-  final _dropMaskVisible = false.obs; // TODO impl drop mask
+  final _dropMaskVisible = false.obs;
+  final _jobScrollController = ScrollController();
   final _overlayKeyState = OverlayKeyState();
   final _uniqueKey = UniqueKey();
 
@@ -126,6 +128,7 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   @override
   void dispose() {
+    _jobScrollController.dispose();
     model.close().whenComplete(() {
       _ffi.close();
       _ffi.dialogManager.dismissAll();
@@ -134,6 +137,14 @@ class _FileManagerPageState extends State<FileManagerPage>
     });
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// Hosts before 1.4.2 cannot start in the middle of a file.
+  String _resumeTip(JobProgress job) {
+    final verb = job.state == JobState.error ? '重试' : translate("Resume");
+    final resumes = versionCmp(_ffi.ffiModel.pi.version, '1.4.2') >= 0 ||
+        (job.state == JobState.paused && !job.isRemoteToLocal);
+    return resumes ? '$verb（从断点继续）' : '$verb（对方版本较旧，当前文件会重新传输）';
   }
 
   @override
@@ -189,15 +200,57 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   Widget dropArea(FileManagerView fileView) {
     return DropTarget(
-        onDragDone: (detail) =>
-            handleDragDone(detail, fileView.controller.isLocal),
-        onDragEntered: (enter) {
+      onDragDone: (detail) {
+        _dropMaskVisible.value = false;
+        handleDragDone(detail, fileView.controller.isLocal);
+      },
+      onDragEntered: (enter) {
+        if (!fileView.controller.isLocal) {
           _dropMaskVisible.value = true;
-        },
-        onDragExited: (exit) {
-          _dropMaskVisible.value = false;
-        },
-        child: fileView);
+        }
+      },
+      onDragExited: (exit) {
+        _dropMaskVisible.value = false;
+      },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          fileView,
+          if (!fileView.controller.isLocal)
+            Obx(() => _dropMaskVisible.value
+                ? IgnorePointer(
+                    child: Container(
+                      margin: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: MyTheme.accent.withOpacity(0.10),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                            color: MyTheme.accent, width: 2),
+                      ),
+                      child: const Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.cloud_upload_outlined,
+                                size: 36, color: MyTheme.accent),
+                            SizedBox(height: 8),
+                            Text(
+                              '松开以上传文件到此目录',
+                              style: TextStyle(
+                                color: MyTheme.accent,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
+                : const Offstage()),
+        ],
+      ),
+    );
   }
 
   Widget generateCard(Widget child) {
@@ -236,7 +289,7 @@ class _FileManagerPageState extends State<FileManagerPage>
     }
 
     statusListView(List<JobProgress> jobs) => ListView.builder(
-          controller: ScrollController(),
+          controller: _jobScrollController,
           itemBuilder: (BuildContext context, int index) {
             final item = jobs[index];
             final status = item.getStatus();
@@ -280,6 +333,21 @@ class _FileManagerPageState extends State<FileManagerPage>
                                       color: MyTheme.darkGray,
                                     )).marginOnly(top: 6),
                               ),
+                              if (item.type == JobType.transfer &&
+                                  item.target.isNotEmpty)
+                                Tooltip(
+                                  waitDuration: Duration(milliseconds: 500),
+                                  message: item.target,
+                                  child: Text(
+                                      '${item.isRemoteToLocal ? '保存到本机' : '发送到对方'}：'
+                                      '${PathUtil.dirname(item.target, item.targetIsWindows)}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: MyTheme.darkGray,
+                                      )).marginOnly(top: 4),
+                                ),
                               Offstage(
                                 offstage: item.type != JobType.transfer ||
                                     item.state != JobState.inProgress,
@@ -304,8 +372,9 @@ class _FileManagerPageState extends State<FileManagerPage>
                                             children: [
                                               if (item.recvJobRes)
                                                 TextSpan(
-                                                  text:
-                                                      ' ${readableFileSize(item.speed)}/s',
+                                                  text: item.etaText.isEmpty
+                                                      ? ' ${readableFileSize(item.speed)}/s'
+                                                      : ' ${readableFileSize(item.speed)}/s · ${item.etaText}',
                                                   style: TextStyle(
                                                     fontSize: 12,
                                                     fontWeight: FontWeight.w300,
@@ -332,11 +401,20 @@ class _FileManagerPageState extends State<FileManagerPage>
                           mainAxisAlignment: MainAxisAlignment.end,
                           children: [
                             Offstage(
-                              offstage: item.state != JobState.paused,
+                              offstage: item.state != JobState.paused &&
+                                  item.state != JobState.error,
                               child: MenuButton(
-                                tooltip: translate("Resume"),
+                                tooltip: _resumeTip(item),
                                 onPressed: () {
-                                  jobController.resumeJob(item.id);
+                                  if (item.state == JobState.error) {
+                                    jobController.retryJob(
+                                      item.id,
+                                      peerVersion:
+                                          _ffi.ffiModel.pi.version,
+                                    );
+                                  } else {
+                                    jobController.resumeJob(item.id);
+                                  }
                                 },
                                 child: SvgPicture.asset(
                                   "assets/refresh.svg",
@@ -346,15 +424,54 @@ class _FileManagerPageState extends State<FileManagerPage>
                                 hoverColor: MyTheme.accent80,
                               ),
                             ),
+                            if (item.type == JobType.transfer &&
+                                item.state == JobState.inProgress &&
+                                !isWeb)
+                              MenuButton(
+                                tooltip: '暂停',
+                                onPressed: () => jobController.pauseJob(item.id),
+                                child: const Icon(Icons.pause_rounded,
+                                    size: 18, color: Colors.white),
+                                color: MyTheme.accent,
+                                hoverColor: MyTheme.accent80,
+                              ),
+                            if (item.type == JobType.transfer &&
+                                item.state == JobState.done &&
+                                item.isRemoteToLocal &&
+                                item.err.isEmpty &&
+                                !isWeb)
+                              MenuButton(
+                                tooltip: '打开所在文件夹',
+                                onPressed: () async {
+                                  if (!await revealLocalPath(item.to)) {
+                                    showToast('文件已不在原来的位置');
+                                  }
+                                },
+                                child: const Icon(Icons.folder_open_rounded,
+                                    size: 18, color: Colors.white),
+                                color: MyTheme.accent,
+                                hoverColor: MyTheme.accent80,
+                              ),
                             MenuButton(
-                              tooltip: translate("Delete"),
+                              tooltip: item.state == JobState.inProgress
+                                  ? '取消传输'
+                                  : translate("Delete"),
                               child: SvgPicture.asset(
                                 "assets/close.svg",
                                 colorFilter: svgColor(Colors.white),
                               ),
                               onPressed: () {
-                                jobController.jobTable.removeAt(index);
-                                jobController.cancelJob(item.id);
+                                if (item.state == JobState.inProgress ||
+                                    (item.type == JobType.transfer &&
+                                        item.state == JobState.paused)) {
+                                  item.state = JobState.done;
+                                  item.err = 'cancel';
+                                  jobController.cancelJob(item.id);
+                                  jobController.jobTable.refresh();
+                                } else {
+                                  jobController.jobTable.removeAt(index);
+                                  jobController.cancelJob(item.id);
+                                }
                               },
                               color: MyTheme.accent,
                               hoverColor: MyTheme.accent80,
@@ -371,12 +488,39 @@ class _FileManagerPageState extends State<FileManagerPage>
           itemCount: jobController.jobTable.length,
         );
 
+    final policy = Row(children: [
+      Text('遇到同名文件：',
+          style: TextStyle(
+              fontSize: 12, color: Theme.of(context).tabBarTheme.labelColor)),
+      Expanded(
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<ConflictPolicy>(
+            isExpanded: true,
+            isDense: true,
+            value: ConflictPolicy.load(),
+            items: [
+              for (final p in ConflictPolicy.values)
+                DropdownMenuItem(
+                    value: p,
+                    child: Text(p.label, style: const TextStyle(fontSize: 12)))
+            ],
+            onChanged: (p) async {
+              await p?.save();
+              if (mounted) setState(() {});
+            },
+          ),
+        ),
+      ),
+    ]).marginOnly(bottom: 8, left: 4);
+
     return PreferredSize(
       preferredSize: const Size(200, double.infinity),
       child: Container(
           margin: const EdgeInsets.only(top: 16.0, bottom: 16.0, right: 16.0),
           padding: const EdgeInsets.all(8.0),
-          child: Obx(
+          child: Column(children: [
+            if (!isWeb) policy,
+            Expanded(child: Obx(
             () => jobController.jobTable.isEmpty
                 ? generateCard(
                     Center(
@@ -402,25 +546,37 @@ class _FileManagerPageState extends State<FileManagerPage>
                     ),
                   )
                 : statusListView(jobController.jobTable),
-          )),
+          ))])),
     );
   }
 
   void handleDragDone(DropDoneDetails details, bool isLocal) {
-    if (isLocal) {
-      // ignore local
+    if (isLocal || details.files.isEmpty) {
       return;
     }
-    final items = SelectedItems(isLocal: false);
+    // Dropping local Finder files onto the remote pane uploads local -> remote.
+    final items = SelectedItems(isLocal: true);
+    var skipped = 0;
     for (var file in details.files) {
-      final f = File(file.path);
-      items.add(Entry()
-        ..path = file.path
-        ..name = file.name
-        ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
+      try {
+        final isDir = FileSystemEntity.isDirectorySync(file.path);
+        final size = isDir ? 0 : File(file.path).lengthSync();
+        items.add(Entry()
+          ..path = file.path
+          ..name = file.name
+          ..entryType = isDir ? 2 : 4
+          ..size = size);
+      } catch (e) {
+        skipped++;
+        debugPrint('handleDragDone skip unreadable file ${file.path}: $e');
+      }
     }
-    final otherSideData = model.localController.directoryData();
-    model.remoteController.sendFiles(items, otherSideData);
+    if (skipped > 0) {
+      showToast('已跳过 $skipped 个无法读取的文件');
+    }
+    if (items.items.isEmpty) return;
+    final otherSideData = model.remoteController.directoryData();
+    model.localController.sendFiles(items, otherSideData);
   }
 }
 

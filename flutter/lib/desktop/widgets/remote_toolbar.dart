@@ -22,6 +22,8 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
+import './connection_diagnostics_dialog.dart';
+import './shortcut_policy.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
@@ -129,7 +131,7 @@ String _toolbarRawFraction({
   if (!multiEdgeEnabled) {
     return (legacyFraction != null && legacyFraction.isNotEmpty)
         ? legacyFraction
-        : '0.5';
+        : '0.65';
   }
   if (savedFraction != null && savedFraction.isNotEmpty) {
     return savedFraction;
@@ -139,7 +141,7 @@ String _toolbarRawFraction({
       legacyFraction.isNotEmpty) {
     return legacyFraction;
   }
-  return '0.5';
+  return '0.65';
 }
 
 // Returns the alignment for the wrapper Align that positions the entire
@@ -215,6 +217,10 @@ class _ToolbarDockingOptions {
 final _toolbarDockingOptionsBySession = <String, _ToolbarDockingOptions>{};
 
 String _toolbarDockingCacheKey(SessionID sessionId) => sessionId.toString();
+
+void clearToolbarDockingCache(SessionID sessionId) {
+  _toolbarDockingOptionsBySession.remove(_toolbarDockingCacheKey(sessionId));
+}
 
 _ToolbarDockingOptions? _cachedToolbarDockingOptions(SessionID sessionId) =>
     _toolbarDockingOptionsBySession[_toolbarDockingCacheKey(sessionId)];
@@ -462,7 +468,7 @@ class RemoteToolbar extends StatefulWidget {
 class _RemoteToolbarState extends State<RemoteToolbar> {
   late Debouncer<int> _debouncerHide;
   bool _isCursorOverImage = false;
-  final _fraction = 0.5.obs;
+  final _fraction = 0.65.obs;
   final _edge = _ToolbarEdge.top.obs;
   final _dragging = false.obs;
   // Live drag preview: where the toolbar would dock if the user dropped now.
@@ -472,12 +478,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   // (collapsed handle vs expanded toolbar). Updated after every layout pass.
   final _toolbarSize = Rxn<Size>();
   final _toolbarKey = GlobalKey(debugLabel: 'remote_toolbar_root');
-  // When false (default), the toolbar stays on the top edge and the drag
-  // handle just slides it horizontally — preserving long-standing UX while
-  // still fixing the bug where dragging only moved the handle. When true,
-  // the user has opted into multi-edge docking with nearest-edge snap.
-  // Kept in sync after settings-triggered rebuilds.
-  final _multiEdgeEnabled = false.obs;
+  // olbel Desk: enable multi-edge docking by default so users can move the
+  // toolbar off the remote macOS menu bar onto any screen edge.
+  final _multiEdgeEnabled = true.obs;
   final _dockingOptionsInitialized = false.obs;
   bool _pendingDockingOptionSync = false;
   int _dockingOptionSyncSerial = 0;
@@ -511,9 +514,6 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
     final dragEpoch = _dragEpoch;
 
-    // Use the canonical helper so the option's documented default semantics
-    // apply (allow-* prefix => default false). Keeping it raw-string would
-    // diverge from how _OptionCheckBox displays the same key.
     final multiEdgeEnabled =
         mainGetLocalBoolOptionSync(kOptionAllowMultiEdgeToolbarDock);
     final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
@@ -678,6 +678,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   @override
   dispose() {
     ++_dockingOptionSyncSerial;
+    _debouncerHide.cancel();
     widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
     super.dispose();
   }
@@ -804,6 +805,28 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       BuildContext context, _ToolbarEdge edge, bool isHorizontal) {
     final List<Widget> toolbarItems = [];
     toolbarItems.add(_PinMenu(state: widget.state));
+    // Fullscreen toggle directly accessible in the main toolbar row.
+    toolbarItems.add(Obx(() {
+      final isFs = stateGlobal.fullscreen.value;
+      return Tooltip(
+        message: isMacOS
+            ? (isFs ? '退出全屏 (Ctrl+Cmd+F)' : '进入全屏 (Ctrl+Cmd+F)')
+            : (isFs ? '退出全屏 (Ctrl+Alt+F)' : '进入全屏 (Ctrl+Alt+F)'),
+        child: SizedBox(
+          width: _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            splashRadius: 16,
+            icon: Icon(
+              isFs ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+              size: 19,
+            ),
+            onPressed: () => _setFullscreen(!isFs),
+          ),
+        ),
+      );
+    }));
     toolbarItems.add(Obx(() {
       final privacyModeState = PrivacyModeState.find(widget.id);
       if ((privacyModeState.isEmpty ||
@@ -851,13 +874,89 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
             'Y') {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
     }
+    // Quick File Transfer shortcut for the active peer.
+    if (!isWeb) {
+      toolbarItems.add(Tooltip(
+        message: '打开文件传输',
+        child: SizedBox(
+          width: _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            splashRadius: 16,
+            icon: const Icon(Icons.folder_copy_outlined, size: 17),
+            onPressed: () => connect(context, widget.id, isFileTransfer: true),
+          ),
+        ),
+      ));
+    }
+    // Quick Quality Mode & Clipboard Direction menus.
+    toolbarItems.add(_ScaleMenu(ffi: widget.ffi));
+    toolbarItems.add(_QuickQualityMenu(ffi: widget.ffi));
+    if (widget.ffi.connType == ConnType.defaultConn) {
+      toolbarItems.add(_ClipboardDirectionMenu(ffi: widget.ffi));
+    }
+    // Live connection quality chip (opens Diagnostics dialog; compact icon when vertical).
+    if (isHorizontal) {
+      toolbarItems.add(_LiveQualityChip(ffi: widget.ffi));
+    } else {
+      toolbarItems.add(Tooltip(
+        message: '连接质量与诊断',
+        child: SizedBox(
+          width: _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            splashRadius: 16,
+            icon: const Icon(Icons.network_check_rounded, size: 17),
+            onPressed: () => showConnectionDiagnosticsDialog(context, widget.ffi),
+          ),
+        ),
+      ));
+    }
+    // Reset toolbar position to top-center default.
+    toolbarItems.add(Tooltip(
+      message: '重置工具栏位置',
+      child: SizedBox(
+        width: _ToolbarTheme.buttonSize,
+        height: _ToolbarTheme.buttonSize,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          splashRadius: 16,
+          icon: const Icon(Icons.restart_alt_rounded, size: 17),
+          onPressed: () {
+            _edge.value = _ToolbarEdge.top;
+            _fraction.value = 0.5;
+            widget.state.collapse.value = false;
+            widget.state.hide.value = false;
+            _cacheToolbarDockingOptions(
+              sessionId: widget.ffi.sessionId,
+              edge: _ToolbarEdge.top,
+              fraction: 0.5,
+              multiEdgeEnabled: _multiEdgeEnabled.value,
+            );
+            bind.sessionPeerOption(
+              sessionId: widget.ffi.sessionId,
+              name: kOptionRemoteMenubarEdge,
+              value: 'top',
+            );
+            bind.sessionPeerOption(
+              sessionId: widget.ffi.sessionId,
+              name: kOptionRemoteMenubarFraction,
+              value: '0.5',
+            );
+            showToast('工具栏已恢复默认顶部居中位置');
+          },
+        ),
+      ),
+    ));
     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
     if (!isWeb) {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
-    final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
+    final toolbarBorderRadius = BorderRadius.all(Radius.circular(10.0));
     // innerAxis: how the toolbar icons themselves flow.
     // outerAxis: how the toolbar block and the handle stack against each other
     // (perpendicular to the dock edge, so the handle hangs off the interior face).
@@ -2132,6 +2231,21 @@ class _CustomScaleMenuControlsState
           ),
         ]),
       ),
+      Wrap(
+        alignment: WrapAlignment.center,
+        children: [
+          for (final percent in const [100, 125, 150, 175, 200])
+            TextButton(
+              style: TextButton.styleFrom(
+                minimumSize: const Size(44, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 5),
+                backgroundColor: scaleValue == percent ? colorScheme.primaryContainer : null,
+              ),
+              onPressed: () => nudgeScale(percent - scaleValue),
+              child: Text('$percent%'),
+            ),
+        ],
+      ),
       Divider(),
     ]);
   }
@@ -2716,21 +2830,15 @@ class _KeyboardMenu extends StatelessWidget {
     final inputSource = stateGlobal.getInputSource();
     final enabled = !ffi.ffiModel.viewOnly;
     final children = <Widget>[Divider()];
-    children.addAll(supportedInputSourceList.map((e) {
-      final d = e as List<dynamic>;
+    children.addAll(ShortcutPolicy.values.map((policy) {
       return RdoMenuButton<String>(
-        child: Text(translate(d[1] as String)),
-        value: d[0] as String,
-        groupValue: inputSource,
+        child: Text(policy.label),
+        value: policy.name,
+        groupValue: ShortcutPolicy.load(inputSource).name,
         onChanged: enabled
             ? (v) async {
-                if (v != null) {
-                  await stateGlobal.setInputSource(ffi.sessionId, v);
-                  // Release native input; see the macOS trade-offs in RemotePage.
-                  if (isMacOS) ffi.inputModel.enterOrLeave(false);
-                  await ffi.ffiModel.checkDesktopKeyboardMode();
-                  await ffi.inputModel.updateKeyboardMode();
-                }
+                await policy.save();
+                await applyShortcutPolicy(ffi);
               }
             : null,
         ffi: ffi,
@@ -3679,8 +3787,8 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
           borderRadius: widget.borderRadius,
         ),
         child: SizedBox(
-          height: widget.isHorizontal ? 20 : null,
-          width: widget.isHorizontal ? null : 20,
+          height: widget.isHorizontal ? 16 : null,
+          width: widget.isHorizontal ? null : 16,
           child: child,
         ),
       ),
@@ -3828,5 +3936,227 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
         ),
       );
     });
+  }
+}
+
+/// Compact live latency/FPS indicator chip inside the floating remote toolbar.
+/// Clicking opens the user-friendly Connection Diagnostics dialog.
+class _LiveQualityChip extends StatelessWidget {
+  final FFI ffi;
+
+  const _LiveQualityChip({required this.ffi});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final qm = ffi.qualityMonitorModel;
+    return ChangeNotifierProvider.value(
+      value: qm,
+      child: Consumer<QualityMonitorModel>(
+        builder: (context, model, _) {
+          final delayRaw = model.data.delay ?? '';
+          final rates = model.data.displayRates;
+          final delayMs = int.tryParse(delayRaw);
+          final Color dotColor;
+          final Color fgColor;
+          if (delayMs == null) {
+            dotColor = const Color(0xFF94A3B8);
+            fgColor = isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569);
+          } else if (delayMs <= 60) {
+            dotColor = const Color(0xFF16A34A);
+            fgColor = isDark ? const Color(0xFF86EFAC) : const Color(0xFF15803D);
+          } else if (delayMs <= 150) {
+            dotColor = const Color(0xFFD97706);
+            fgColor = isDark ? const Color(0xFFFCD34D) : const Color(0xFFB45309);
+          } else {
+            dotColor = const Color(0xFFDC2626);
+            fgColor = isDark ? const Color(0xFFFCA5A5) : const Color(0xFFB91C1C);
+          }
+          final labelParts = <String>[];
+          if (delayMs != null) {
+            labelParts.add('${delayMs}ms');
+          }
+          if (rates.isNotEmpty) {
+            labelParts.add(rates.length == 1 ? model.data.fpsLabel : '${rates.length} 屏');
+          }
+          final label = labelParts.isEmpty ? '连接质量' : labelParts.join(' · ');
+          return Tooltip(
+            message: '点击查看连接质量详情与诊断建议',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => showConnectionDiagnosticsDialog(context, ffi),
+              child: Container(
+                height: 24,
+                margin: const EdgeInsets.symmetric(horizontal: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: dotColor.withOpacity(isDark ? 0.18 : 0.12),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: fgColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Fit, original size, larger and smaller, one click away.
+class _ScaleMenu extends StatelessWidget {
+  final FFI ffi;
+  const _ScaleMenu({required this.ffi});
+
+  static const _steps = [25, 50, 75, 100, 125, 150, 175, 200, 250, 300, 400];
+
+  Future<void> _setStyle(String style) async {
+    await bind.sessionSetViewStyle(sessionId: ffi.sessionId, value: style);
+    await ffi.canvasModel.updateViewStyle();
+  }
+
+  Future<void> _zoom(bool larger) async {
+    final now = (ffi.canvasModel.scale * ffi.canvasModel.devicePixelRatio * 100)
+        .round();
+    final percent = nextZoom(now, larger, _steps);
+    await bind.sessionSetFlutterOption(
+        sessionId: ffi.sessionId,
+        k: kCustomScalePercentKey,
+        v: percent.toString());
+    await _setStyle(kRemoteViewStyleCustom);
+    showToast('$percent%');
+  }
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+        message: '画面缩放',
+        child: PopupMenuButton<String>(
+          padding: EdgeInsets.zero,
+          icon: const Icon(Icons.aspect_ratio_rounded, size: 17),
+          onSelected: (v) => switch (v) {
+            'in' => _zoom(true),
+            'out' => _zoom(false),
+            _ => _setStyle(v),
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+                value: kRemoteViewStyleAdaptive, child: Text('适应窗口')),
+            PopupMenuItem(
+                value: kRemoteViewStyleOriginal, child: Text('原始比例')),
+            PopupMenuDivider(),
+            PopupMenuItem(value: 'in', child: Text('放大')),
+            PopupMenuItem(value: 'out', child: Text('缩小')),
+          ],
+        ),
+      );
+}
+
+class _QuickQualityMenu extends StatelessWidget {
+  final FFI ffi;
+
+  const _QuickQualityMenu({required this.ffi});
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: '快速切换画质模式',
+      child: PopupMenuButton<String>(
+        padding: EdgeInsets.zero,
+        icon: const Icon(Icons.high_quality_outlined, size: 17),
+        onSelected: (value) async {
+          await bind.sessionSetImageQuality(
+              sessionId: ffi.sessionId, value: value);
+          final label = switch (value) {
+            'office' => '办公模式（文字清晰）',
+            'low' => '流畅模式（低延迟）',
+            'original' => '原画优先（需要较快的网络）',
+            'best' => '高清模式（文字和画面最清楚）',
+            'custom' => '自定义模式',
+            _ => '均衡模式（自动调节）',
+          };
+          showToast('已切换至$label');
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'balanced', child: Text('均衡模式（自动调节，推荐）')),
+          PopupMenuItem(value: 'office', child: Text('办公模式（文字清晰）')),
+          PopupMenuItem(value: 'low', child: Text('流畅模式（高帧率低延迟）')),
+          PopupMenuItem(value: 'best', child: Text('高清模式')),
+          PopupMenuItem(value: 'original', child: Text('原画优先（需要较快的网络）')),
+          PopupMenuItem(value: 'custom', child: Text('自定义（在显示设置里调整）')),
+        ],
+      ),
+    );
+  }
+}
+
+class _ClipboardDirectionMenu extends StatelessWidget {
+  final FFI ffi;
+
+  const _ClipboardDirectionMenu({required this.ffi});
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: '剪贴板同步方向',
+      child: PopupMenuButton<String>(
+        padding: EdgeInsets.zero,
+        icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+        onSelected: (mode) async {
+          if (mode == 'send-now') {
+            final result =
+                await bind.sessionSendClipboard(sessionId: ffi.sessionId);
+            showToast(switch (result) {
+              'sent' => '已把本机剪贴板发送到对方',
+              'empty' => '本机剪贴板没有可发送的文字或图片。复制文件请使用文件传输',
+              'not-allowed' => '当前的同步方向或对方的权限不允许发送',
+              _ => '发送失败，请稍后重试',
+            });
+            return;
+          }
+          await bind.sessionPeerOption(
+            sessionId: ffi.sessionId,
+            name: 'clipboard-sync-mode',
+            value: mode,
+          );
+          final label = switch (mode) {
+            'local_to_remote' => '仅发送到远程',
+            'remote_to_local' => '仅接收远程',
+            'off' => '已禁用剪贴板同步',
+            _ => '双向同步',
+          };
+          showToast('剪贴板：$label');
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'send-now', child: Text('立即发送本机剪贴板')),
+          PopupMenuDivider(),
+          PopupMenuItem(value: 'bidirectional', child: Text('剪贴板：双向同步')),
+          PopupMenuItem(value: 'local_to_remote', child: Text('剪贴板：仅发送到远程')),
+          PopupMenuItem(value: 'remote_to_local', child: Text('剪贴板：仅接收远程')),
+          PopupMenuItem(value: 'off', child: Text('剪贴板：禁用同步')),
+        ],
+      ),
+    );
   }
 }

@@ -151,11 +151,13 @@ impl PasteboardContext {
         })
     }
 
+    const TEMP_FILE_TTL: Duration = Duration::from_secs(120);
+
     fn init_thread_remove_file(rx: Receiver<String>) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let mut cur_file: Option<String> = None;
             loop {
-                match rx.recv_timeout(Duration::from_secs(30)) {
+                match rx.recv_timeout(Self::TEMP_FILE_TTL) {
                     Ok(path) => {
                         if let Some(file) = cur_file.take() {
                             if !file.is_empty() {
@@ -191,6 +193,7 @@ impl PasteboardContext {
 
     fn temp_files_count() -> usize {
         let mut count = 0;
+        let now = std::time::SystemTime::now();
         if let Ok(entries) = placeholder_dir().and_then(std::fs::read_dir) {
             for entry in entries {
                 if let Ok(entry) = entry {
@@ -199,7 +202,27 @@ impl PasteboardContext {
                         if let Some(file_name) = path.file_name() {
                             if let Some(file_name_str) = file_name.to_str() {
                                 if file_name_str.starts_with(TEMP_FILE_PREFIX) {
-                                    count += 1;
+                                    // Auto-prune expired placeholder files so stale entries never block future pastes.
+                                    let expired = entry
+                                        .metadata()
+                                        .and_then(|m| m.modified())
+                                        .ok()
+                                        .and_then(|mtime| now.duration_since(mtime).ok())
+                                        .map(|age| age >= Self::TEMP_FILE_TTL)
+                                        .unwrap_or(false);
+                                    if expired {
+                                        if let Err(e) = std::fs::remove_file(&path) {
+                                            if e.kind() != std::io::ErrorKind::NotFound {
+                                                log::debug!(
+                                                    "Failed to prune expired temp pasteboard file {:?}: {}",
+                                                    path,
+                                                    e
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        count += 1;
+                                    }
                                 }
                             }
                         }

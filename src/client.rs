@@ -93,6 +93,8 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+mod connect_stages;
+pub use connect_stages::ConnectStages;
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]
@@ -822,8 +824,18 @@ impl Client {
         // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
+        let dns = connect_stages::time_dns(&rendezvous_server).await;
         let mut start = Instant::now();
+        if !matches!(conn_type, ConnType::PORT_FORWARD | ConnType::RDP) {
+            connect_stages::begin_relay(&rendezvous_server);
+        }
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        interface.get_lch().write().unwrap().stages = ConnectStages {
+            dns,
+            signal: connect_stages::ms(start),
+            ..Default::default()
+        };
+        let asked = Instant::now();
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -1055,6 +1067,11 @@ impl Client {
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
                             rr.relay_server
+                        );
+                        interface.get_lch().write().unwrap().stages.peer = connect_stages::ms(asked);
+                        connect_stages::remember_relay(
+                            &rendezvous_server,
+                            &check_port(&rr.relay_server, RELAY_PORT),
                         );
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
@@ -1864,12 +1881,15 @@ impl Client {
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        let mut conn = match connect_stages::RELAY_HEAD_START.take(&relay_server).await {
+            Some(conn) => conn,
+            None => connect_tcp(
+                ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+                CONNECT_TIMEOUT,
+            )
+            .await
+            .with_context(|| "Failed to connect to relay server")?,
+        };
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -2839,9 +2859,22 @@ struct ConnToken {
 }
 
 /// Login config handler for [`Client`].
+/// Quality modes that any host understands as a custom quality: how good, on the scale of the custom
+/// slider, and how many frames a second.
+pub fn quality_preset(mode: &str) -> Option<(i32, i32)> {
+    match mode {
+        // Sharp text matters more than motion.
+        "office" => Some((60, 24)),
+        // Nearly no visible loss, for fast networks. About 2.7 times the bitrate of "best".
+        "original" => Some((200, 30)),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    pub stages: ConnectStages,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3393,8 +3426,16 @@ impl LoginConfigHandler {
             }
         }
         let q = self.image_quality.clone();
-        if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
-            msg.image_quality = q.into();
+        if let Some((quality, fps)) = quality_preset(&q) {
+            msg.custom_image_quality = self.preset_image_quality(quality);
+            msg.custom_fps = fps;
+            *self.custom_fps.lock().unwrap() = Some(fps as _);
+        } else if let Some(q_enum) = self.get_image_quality_enum(&q, ignore_default) {
+            msg.image_quality = q_enum.into();
+            if q == "low" {
+                msg.custom_fps = 60;
+                *self.custom_fps.lock().unwrap() = Some(60);
+            }
         } else if q == "custom" {
             let config = self.load_config();
             let allow_more = !crate::using_public_server() || self.direct == Some(true);
@@ -3407,7 +3448,13 @@ impl LoginConfigHandler {
                 }
                 quality
             };
-            msg.custom_image_quality = quality << 8;
+            let cap_64k = self
+                .options
+                .get("custom-max-bitrate")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|kbps| ((kbps.saturating_add(63)) / 64).min(2047) as i32)
+                .unwrap_or(0);
+            msg.custom_image_quality = (cap_64k << 20) | ((quality & 0xFFF) << 8) | 5;
             #[cfg(feature = "flutter")]
             if let Some(custom_fps) = self.options.get("custom-fps") {
                 let mut custom_fps = custom_fps.parse().unwrap_or(30);
@@ -3556,9 +3603,15 @@ impl LoginConfigHandler {
     /// * `bitrate` - The given bitrate.
     /// * `quantizer` - The given quantizer.
     pub fn save_custom_image_quality(&mut self, image_quality: i32) -> Message {
+        let cap_64k = self
+            .options
+            .get("custom-max-bitrate")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|kbps| ((kbps.saturating_add(63)) / 64).min(2047) as i32)
+            .unwrap_or(0);
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
-            custom_image_quality: image_quality << 8,
+            custom_image_quality: (cap_64k << 20) | ((image_quality & 0xFFF) << 8) | 5,
             ..Default::default()
         });
         let mut msg_out = Message::new();
@@ -3570,6 +3623,17 @@ impl LoginConfigHandler {
         msg_out
     }
 
+    /// The wire value of one of our own quality modes, with the user's bandwidth limit.
+    fn preset_image_quality(&self, quality: i32) -> i32 {
+        let cap_64k = self
+            .options
+            .get("custom-max-bitrate")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|kbps| ((kbps.saturating_add(63)) / 64).min(2047) as i32)
+            .unwrap_or(0);
+        (cap_64k << 20) | (quality << 8) | 2
+    }
+
     /// Save the given image quality to the config.
     /// Return a [`Message`] that contains image quality, or `None` if the image quality is not valid.
     /// # Arguments
@@ -3577,7 +3641,16 @@ impl LoginConfigHandler {
     /// * `value` - The image quality.
     pub fn save_image_quality(&mut self, value: String) -> Option<Message> {
         let mut res = None;
-        if let Some(q) = self.get_image_quality_enum(&value, false) {
+        if let Some((quality, _)) = quality_preset(&value) {
+            let mut misc = Misc::new();
+            misc.set_option(OptionMessage {
+                custom_image_quality: self.preset_image_quality(quality),
+                ..Default::default()
+            });
+            let mut msg_out = Message::new();
+            msg_out.set_misc(misc);
+            res = Some(msg_out);
+        } else if let Some(q) = self.get_image_quality_enum(&value, false) {
             let mut misc = Misc::new();
             misc.set_option(OptionMessage {
                 image_quality: q.into(),
@@ -4003,7 +4076,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
-pub fn start_video_thread<F, T>(
+    pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
@@ -4011,6 +4084,9 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    dropped_frames: Arc<std::sync::atomic::AtomicU64>,
+    decode_ms_x10: Arc<std::sync::atomic::AtomicU32>,
+    awaiting_keyframe: Arc<std::sync::atomic::AtomicBool>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4034,14 +4110,31 @@ pub fn start_video_thread<F, T>(
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
+                                *discard_queue.write().unwrap_or_else(|e| e.into_inner()) = false;
+                                awaiting_keyframe
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
                                 *vf
                             }
                             MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
-                                        continue;
+                                if awaiting_keyframe.load(std::sync::atomic::Ordering::Relaxed)
+                                    || *discard_queue.read().unwrap_or_else(|e| e.into_inner())
+                                {
+                                    if video_queue
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .pop()
+                                        .is_some()
+                                    {
+                                        dropped_frames
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
+                                    continue;
+                                }
+                                if let Some(vf) = video_queue
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pop()
+                                {
                                     vf
                                 } else {
                                     continue;
@@ -4085,28 +4178,44 @@ pub fn start_video_thread<F, T>(
                                     }
 
                                     // fps calculation
+                                    let frame_decode_ms = start.elapsed();
+                                    let cur_x10 = (frame_decode_ms.as_secs_f32() * 10000.0)
+                                        .round()
+                                        .min(u32::MAX as f32) as u32;
+                                    let prev_x10 = decode_ms_x10
+                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                    let next_x10 = if prev_x10 == 0 {
+                                        cur_x10
+                                    } else {
+                                        (prev_x10 * 4 + cur_x10) / 5
+                                    };
+                                    decode_ms_x10
+                                        .store(next_x10, std::sync::atomic::Ordering::Relaxed);
                                     fps_calculate(
                                         &mut skip_beginning,
                                         &fps,
                                         format_changed,
-                                        start.elapsed(),
+                                        frame_decode_ms,
                                         &mut count,
                                         &mut duration,
                                     );
                                 }
                                 Err(e) => {
-                                    // This is a simple workaround.
-                                    //
-                                    // I only see the following error:
-                                    // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
-                                    // When switching from all displays to one display, the error occurs.
-                                    // eg:
-                                    // 1. Connect to a device with two displays (A and B).
-                                    // 2. Switch to display A. The error occurs.
-                                    // 3. If the error does not occur. Switch from A to display B. The error occurs.
-                                    //
-                                    // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
+                                    awaiting_keyframe
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let q = video_queue.read().unwrap_or_else(|e| e.into_inner());
+                                    let mut drained = 0u64;
+                                    while q.pop().is_some() {
+                                        drained += 1;
+                                    }
+                                    drop(q);
+                                    if drained > 0 {
+                                        dropped_frames.fetch_add(
+                                            drained,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
                                     session.refresh_video(display as _);
                                 }
                                 _ => {}
@@ -5129,6 +5238,7 @@ pub enum Data {
     SetConfirmOverrideFile((i32, i32, bool, bool, bool)),
     AddJob((i32, JobType, String, String, i32, bool, bool)),
     ResumeJob((i32, bool)),
+    PauseJob((i32, bool)),
     RecordScreen(bool),
     ElevateDirect,
     ElevateWithLogon(String, String),
@@ -5302,23 +5412,29 @@ lazy_static::lazy_static! {
 /// * `text` - The text of the message.
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
+    let lower = text.to_lowercase();
     msgtype == "error"
         && title == "Connection Error"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
-            || (!text.to_lowercase().contains("offline")
-                && !text.to_lowercase().contains("not exist")
-                && (!text.to_lowercase().contains("handshake")
+            || (!lower.contains("offline")
+                && !lower.contains("not exist")
+                && (!lower.contains("handshake")
                     // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
-                    || text
-                        .to_lowercase()
-                        .contains("connection reset without closing handshake") && use_ws())
-                && !text.to_lowercase().contains("failed")
-                && !text.to_lowercase().contains("resolve")
-                && !text.to_lowercase().contains("mismatch")
-                && !text.to_lowercase().contains("manually")
-                && !text.to_lowercase().contains("restricted")
-                && !text.to_lowercase().contains("incoming only")
-                && !text.to_lowercase().contains("not allowed")))
+                    || lower.contains("connection reset without closing handshake") && use_ws())
+                && !lower.contains("failed")
+                && !lower.contains("resolve")
+                && !lower.contains("mismatch")
+                && !lower.contains("manually")
+                && !lower.contains("restricted")
+                && !lower.contains("incoming only")
+                && !lower.contains("not allowed")
+                && !lower.contains("rejected")
+                && !lower.contains("wrong password")
+                && !lower.contains("tls")
+                && !lower.contains("certificate")
+                && !lower.contains("401")
+                && !lower.contains("403")
+                && !lower.contains("404")))
 }
 
 #[cfg(test)]

@@ -306,6 +306,11 @@ static CFMachPortRef g_eventTap = NULL;
 static CFRunLoopSourceRef g_runLoopSource = NULL;
 static std::mutex g_privacyModeMutex;
 static bool g_privacyModeActive = false;
+// See macos_notice.mm.
+extern "C" bool MacShowNotice(const char *text);
+extern "C" void MacHideNotice();
+// The notice covers the screens instead of the gamma blackout, which nothing can be shown on.
+static bool g_privacyNoticeShown = false;
 
 // Flag to request asynchronous shutdown of privacy mode.
 // This is set by DisplayReconfigurationCallback when an error occurs, instead of calling
@@ -783,6 +788,14 @@ static bool TurnOffPrivacyModeInternal() {
     // 2. Input - restore (tear down EventTap on main thread)
     TeardownEventTapOnMainThread();
 
+    if (g_privacyNoticeShown) {
+        MacHideNotice();
+        g_privacyNoticeShown = false;
+        g_privacyModeActive = false;
+        g_privacyModeShutdownRequested = false;
+        return true;
+    }
+
     // 3. Gamma - restore using UUID to find current DisplayID
     bool restoreSuccess = RestoreAllGammas();
     
@@ -801,7 +814,8 @@ static bool TurnOffPrivacyModeInternal() {
     return restoreSuccess;
 }
 
-extern "C" bool MacSetPrivacyMode(bool on) {
+/// `notice`: what to show on the screens, or null or empty for plain black ones.
+extern "C" bool MacSetPrivacyMode(bool on, const char *notice) {
     if (!on && ![NSThread isMainThread]) {
         {
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
@@ -814,7 +828,7 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         // queue while holding the mutex. Turn privacy mode off on the main queue instead.
         __block bool result = true;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            result = MacSetPrivacyMode(false);
+            result = MacSetPrivacyMode(false, NULL);
         });
         return result;
     }
@@ -828,6 +842,18 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         // 1. Input Blocking - set up EventTap on main thread
         if (!SetupEventTapOnMainThread()) {
             return false;
+        }
+
+        // The notice follows display changes by itself. Shown before the reconfiguration callback
+        // is registered, which takes the mutex on the main thread that this waits for.
+        if (notice && *notice) {
+            if (!MacShowNotice(notice)) {
+                TeardownEventTapOnMainThread();
+                return false;
+            }
+            g_privacyNoticeShown = true;
+            g_privacyModeActive = true;
+            return true;
         }
 
         // 2. Register display reconfiguration callback to handle hot-plug events

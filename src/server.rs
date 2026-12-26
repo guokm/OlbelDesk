@@ -77,7 +77,7 @@ pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
-mod video_qos;
+pub mod video_qos;
 pub mod video_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]
@@ -110,12 +110,23 @@ lazy_static::lazy_static! {
     // Now we use this [`CLIENT_SERVER`] to do following operations:
     // - record local audio, and send to remote
     pub static ref CLIENT_SERVER: ServerPtr = new();
+    /// The server that takes connections to this computer, while it runs.
+    pub static ref HOST_SERVER: Mutex<ServerPtrWeak> = Default::default();
 }
 
 pub struct Server {
     connections: ConnMap,
     services: HashMap<String, Box<dyn Service>>,
     id_count: i32,
+}
+
+/// Ends every connection to this computer, telling the other side that it was on purpose, so that
+/// it does not come back by itself.
+pub fn close_incoming() {
+    let server = HOST_SERVER.lock().unwrap().upgrade();
+    if let Some(server) = server {
+        server.write().unwrap().close_connections();
+    }
 }
 
 pub type ServerPtr = Arc<RwLock<Server>>;

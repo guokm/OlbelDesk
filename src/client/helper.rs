@@ -11,6 +11,21 @@ pub struct QualityStatus {
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    pub queue_depth: Option<usize>,
+    pub dropped_frames: Option<u64>,
+    pub connect_ms: Option<u64>,
+    /// JSON, milliseconds of the steps of connecting.
+    pub stages: Option<String>,
+    pub first_frame_ms: Option<u64>,
+    pub decode_ms: Option<f32>,
+    pub decode_fps: Option<usize>,
+    pub keyframe_requests: Option<u64>,
+    pub reconnect_count: Option<usize>,
+    pub jitter_ms: Option<u32>,
+    pub transport: Option<String>,
+    pub quality_mode: Option<String>,
+    pub encode_ms: Option<f32>,
+    pub server_fps: Option<u32>,
 }
 
 #[inline]

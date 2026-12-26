@@ -1335,17 +1335,15 @@ async fn handle_fs(
                 if !job.file_is_waiting() || job.file_confirmed() {
                     return;
                 }
-                let req = FileTransferSendConfirmRequest {
-                    id,
-                    file_num,
-                    union: if skip {
-                        Some(file_transfer_send_confirm_request::Union::Skip(true))
-                    } else {
-                        Some(file_transfer_send_confirm_request::Union::OffsetBlk(
-                            offset_blk,
-                        ))
-                    },
-                    ..Default::default()
+                let req = if skip {
+                    FileTransferSendConfirmRequest {
+                        id,
+                        file_num,
+                        union: Some(file_transfer_send_confirm_request::Union::Skip(true)),
+                        ..Default::default()
+                    }
+                } else {
+                    fs::confirm_at(id, file_num, offset_blk)
                 };
                 job.confirm(&req).await;
             }

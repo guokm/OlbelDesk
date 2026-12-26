@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:window_manager/window_manager.dart';
 
 enum SystemWindowTheme { light, dark }
 
@@ -19,6 +21,81 @@ class RdPlatformChannel {
       MethodChannel("org.rustdesk.rustdesk/shortcuts_inhibit");
   final MethodChannel _windowChannel =
       MethodChannel("org.rustdesk.rustdesk/window");
+
+  final MethodChannel _backgroundChannel =
+      MethodChannel("com.olbel.desk/background");
+
+  /// Keep running with only a menu bar icon, after the main window was closed.
+  Future<void> enterBackground() async {
+    assert(isMacOS);
+    final name = bind.mainGetAppNameSync();
+    await _backgroundChannel.invokeMethod("enter", {
+      "name": name,
+      "open": "打开 $name",
+      "status": "查看连接状态",
+      "settings": translate('Settings'),
+      "quit": "${translate('Quit')} $name",
+    });
+    _onBackground?.call(true);
+    await windowManager.setSkipTaskbar(true);
+  }
+
+  void Function(bool active)? _onBackground;
+
+  /// Takes the requests of the menu bar item and of quitting. [confirmQuit] returns a question for
+  /// the user, or an empty string to quit at once.
+  Future<void> initBackground({
+    required Future<void> Function() onOpen,
+    required Future<void> Function() onSettings,
+    required Future<void> Function() onStatus,
+    required Future<String> Function() confirmQuit,
+    required Future<void> Function() prepareQuit,
+    required void Function(bool active) onBackground,
+  }) async {
+    assert(isMacOS);
+    _onBackground = onBackground;
+    _backgroundChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case "open":
+          await onOpen();
+        case "settings":
+          await onSettings();
+        case "status":
+          await onStatus();
+        case "confirmQuit":
+          return await confirmQuit();
+        case "prepareQuit":
+          await prepareQuit();
+        default:
+          throw MissingPluginException();
+      }
+    });
+    await _backgroundChannel.invokeMethod("ready");
+  }
+
+  Future<void> setBackgroundStatus(String text) =>
+      _backgroundChannel.invokeMethod("setStatus", text);
+
+  /// Quit as if chosen from the menu: asks first when a connection would end.
+  Future<void> requestQuit() => _backgroundChannel.invokeMethod("quit");
+
+  /// 'enabled', 'disabled', 'needsApproval' or 'unsupported'.
+  Future<String> loginItemState() async =>
+      await _backgroundChannel.invokeMethod<String>("loginItem") ??
+      'unsupported';
+
+  /// Throws a [PlatformException] when macOS refuses.
+  Future<String> setLoginItem(bool enabled) async =>
+      await _backgroundChannel.invokeMethod<String>("setLoginItem", enabled) ??
+      'unsupported';
+
+  /// Back to a normal application with a Dock icon.
+  Future<void> leaveBackground() async {
+    assert(isMacOS);
+    _onBackground?.call(false);
+    await windowManager.setSkipTaskbar(false);
+    await _backgroundChannel.invokeMethod("leave");
+  }
 
   /// Let this sub-window inhibit compositor shortcuts on Wayland while it has
   /// focus.

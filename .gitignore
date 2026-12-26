@@ -69,3 +69,5 @@ flutter/*.sh
 
 # Server address and key, never committed
 /brand.local.env
+# Private key for signing update documents
+/update-key*.txt

@@ -14,6 +14,17 @@ class _Binding extends Fake implements RustdeskImpl {
   final created = <String>[];
   bool? includeHidden;
   int nextId = 0;
+  final options = <String, String>{};
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      options[key] ?? '';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    options[key] = value;
+  }
 
   @override
   String mainGetCommonSync({required String key, dynamic hint}) =>
@@ -76,6 +87,14 @@ class _Fetcher extends FileFetcher {
   List<String> emptyDirectories = [];
   String? timeoutPath;
   bool? includeHidden;
+  List<String> existing = [];
+
+  @override
+  Future<FileDirectory> fetchDirectory(
+          String path, bool isLocal, bool showHidden) async =>
+      FileDirectory()
+        ..path = path
+        ..entries = [for (final n in existing) Entry()..name = n];
 
   @override
   Future<List<FileDirectory>> readEmptyDirs(
@@ -146,6 +165,33 @@ void main() {
     await download('other', directory: true);
     expect(binding.includeHidden, isTrue);
     expect(fetcher.includeHidden, isTrue);
+  });
+
+  test('automatic renaming keeps what is there, empty folders follow',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('rename');
+    addTearDown(() => dir.delete(recursive: true));
+    final root = dir.resolveSymbolicLinksSync();
+    destination.directory.path = root;
+    fetcher.existing = ['a.txt', 'proj', 'proj (1)'];
+    await download('a.txt');
+    expect(binding.sent, ['$root/a.txt'], reason: 'asks by default');
+    binding.sent.clear();
+    binding.options['olbel-transfer-conflict'] = 'rename';
+    fetcher.emptyDirectories = ['/remote/proj/empty'];
+    await download('a.txt');
+    await download('new.txt');
+    await download('proj', directory: true);
+    expect(binding.sent,
+        ['$root/a (1).txt', '$root/new.txt', '$root/proj (2)']);
+    expect(binding.created, ['$root/proj (2)/empty']);
+  });
+
+  test('upload targets of empty folders', () {
+    String at(String path) => PathUtil.getOtherSidePath(
+        '/local/proj', path, false, r'C:\in\proj (1)', true);
+    expect(at('/local/proj/a/b'), r'C:\in\proj (1)\a\b');
+    expect(at('/local/proj'), r'C:\in\proj (1)');
   });
 
   test('a folder scan timeout keeps the rest of the batch', () async {

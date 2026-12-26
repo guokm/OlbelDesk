@@ -594,21 +594,33 @@ class QualityMonitor extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
+                      _row("速率", qualityMonitorModel.data.speed ?? '-'),
+                      _row("帧率", qualityMonitorModel.data.fps ?? '-'),
                       _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Target Bitrate",
+                          "延迟 (RTT)",
+                          qualityMonitorModel.data.delay == null
+                              ? '-'
+                              : "${qualityMonitorModel.data.delay}ms",
+                          rightColor: () {
+                            final d = int.tryParse(
+                                qualityMonitorModel.data.delay ?? '');
+                            if (d == null) return Colors.white;
+                            if (d <= 60) return Colors.greenAccent;
+                            if (d <= 150) return Colors.amberAccent;
+                            return Colors.redAccent;
+                          }()),
+                      _row("目标码率",
                           "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                      _row("编解码", qualityMonitorModel.data.codecFormat ?? '-'),
+                      _row("色度", qualityMonitorModel.data.chroma ?? '-'),
+                      if (qualityMonitorModel.data.queueDepth != null)
+                        _row("队列/丢帧",
+                            "${qualityMonitorModel.data.queueDepth}/${qualityMonitorModel.data.droppedFrames ?? '0'}"),
+                      if (qualityMonitorModel.data.firstFrameMs != null)
+                        _row("首帧耗时",
+                            "${qualityMonitorModel.data.firstFrameMs}ms"),
                       if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
+                        _row("链路", qualityMonitorModel.webrtcTransport!),
                     ],
                   ),
                 )

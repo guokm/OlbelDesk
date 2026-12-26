@@ -13,6 +13,8 @@ class _Session extends Fake implements FFI {
   final sessionId = Uuid().v4obj();
   @override
   late final ffiModel = _Model(this);
+  @override
+  late final qualityMonitorModel = QualityMonitorModel(WeakReference(this));
 }
 
 class _Model extends FfiModel {
@@ -25,6 +27,17 @@ class _Model extends FfiModel {
 }
 
 class _Binding extends Fake implements RustdeskImpl {
+  @override
+  Future<void> sessionPeerOption({required UuidValue sessionId,
+      required String name, required String value, dynamic hint}) async {
+    expect(name, 'last_connected_at');
+    expect(int.parse(value), greaterThan(0));
+  }
+
+  @override
+  Future<bool?> sessionGetToggleOption({required UuidValue sessionId,
+      required String arg, dynamic hint}) async => false;
+
   bool lastTab = true;
   bool viewOnly = false;
 

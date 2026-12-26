@@ -299,5 +299,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
         ("ip_blacklist_tip", "Blocked IPs and CIDR subnets are denied even if whitelisted."),
         ("mcp-server-tip", "Let MCP clients such as Claude control remote computers through RustDesk. The client starts RustDesk with --mcp; no network port is opened. Every connection and control request needs your approval."),
+        ("privacy-notice-default", "This computer is being controlled remotely.\nPlease do not touch it, it will be back in a moment."),
+        ("privacy-notice-tip", "Only people in front of this computer see the text, the remote side sees the desktop as usual. The local keyboard and mouse are blocked until the session ends."),
     ].iter().cloned().collect();
 }

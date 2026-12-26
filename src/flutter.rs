@@ -738,6 +738,53 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                (
+                    "queue_depth",
+                    &status.queue_depth.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "dropped_frames",
+                    &status.dropped_frames.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "connect_ms",
+                    &status.connect_ms.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "first_frame_ms",
+                    &status.first_frame_ms.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "decode_ms",
+                    &status.decode_ms.map_or(NULL, |it| format!("{it:.1}")),
+                ),
+                (
+                    "decode_fps",
+                    &status.decode_fps.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "keyframe_requests",
+                    &status.keyframe_requests.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "reconnect_count",
+                    &status.reconnect_count.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "jitter_ms",
+                    &status.jitter_ms.map_or(NULL, |it| it.to_string()),
+                ),
+                ("transport", &status.transport.map_or(NULL, |it| it)),
+                ("stages", &status.stages.unwrap_or_default()),
+                ("quality_mode", &status.quality_mode.map_or(NULL, |it| it)),
+                (
+                    "encode_ms",
+                    &status.encode_ms.map_or(NULL, |it| format!("{it:.1}")),
+                ),
+                (
+                    "server_fps",
+                    &status.server_fps.map_or(NULL, |it| it.to_string()),
+                ),
             ],
             &[],
         );
@@ -1485,16 +1532,69 @@ pub fn send_clipboard_msg_to_other_sessions(msg: Message, except_session_id: u64
     send_clipboard_msg_impl(msg, false, Some(except_session_id));
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn clipboard_session_allowed(source: u64, receiving: bool) -> bool {
+    let active = sessions::get_session_by_session_id(&get_cur_session_id());
+    let sessions = sessions::get_sessions();
+    let sync = crate::clipboard::is_sync_clipboard_between_sessions_enabled();
+    let single = sessions.iter().filter(|s| s.is_default()).take(2).count() == 1;
+    sessions.iter().any(|s| {
+        let focused = active.as_ref().is_some_and(|a| Arc::ptr_eq(a, s));
+        if !s.is_default() || !(sync || single || focused) {
+            return false;
+        }
+        s.lc.read().is_ok_and(|lc| {
+            if lc.session_id != source || lc.disable_clipboard.v || lc.view_only.v {
+                return false;
+            }
+            match lc.options.get("clipboard-sync-mode").map(String::as_str) {
+                Some("off") => false,
+                Some("local_to_remote") => !receiving,
+                Some("remote_to_local") => receiving,
+                _ => true,
+            }
+        })
+    })
+}
+
 #[cfg(not(target_os = "ios"))]
 fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Option<u64>) {
+    let active_sid = get_cur_session_id();
+    let active_lc_sid = if !active_sid.is_nil() {
+        sessions::get_session_by_session_id(&active_sid)
+            .and_then(|asess| asess.lc.read().ok().map(|lc| lc.session_id))
+    } else {
+        None
+    };
+    let active_count = sessions::get_sessions()
+        .iter()
+        .filter(|s| s.is_default())
+        .count();
+    let sync_between = crate::clipboard::is_sync_clipboard_between_sessions_enabled();
     for s in sessions::get_sessions() {
         if !s.is_default() {
             continue;
+        }
+        // Multi-session privacy isolation: only send local clipboard to the focused tab
+        // unless cross-session sync is explicitly enabled.
+        if except_session_id.is_none() && active_count > 1 && !sync_between {
+            if active_lc_sid.is_none() || s.lc.read().ok().map(|lc| lc.session_id) != active_lc_sid {
+                continue;
+            }
         }
         if let Some(except_session_id) = except_session_id {
             if s.lc.read().unwrap().session_id == except_session_id {
                 continue;
             }
+        }
+        let dir_mode = s
+            .lc
+            .read()
+            .ok()
+            .and_then(|lc| lc.options.get("clipboard-sync-mode").cloned())
+            .unwrap_or_default();
+        if dir_mode == "off" || dir_mode == "remote_to_local" {
+            continue;
         }
         #[cfg(feature = "unix-file-copy-paste")]
         if _is_file {
@@ -2069,6 +2169,11 @@ pub mod sessions {
     }
 
     #[inline]
+    pub fn count() -> usize {
+        SESSIONS.read().unwrap().len()
+    }
+
+    #[inline]
     pub fn get_session_count(peer_id: String, conn_type: ConnType) -> usize {
         SESSIONS
             .read()
@@ -2337,6 +2442,18 @@ pub mod sessions {
                 }
                 break;
             }
+        }
+    }
+
+    // Protocol tests run inside Tokio and must not notify the live desktop service.
+    #[cfg(test)]
+    pub(crate) fn set_test_desktop(peer: &str, session: Option<FlutterSession>) {
+        let key = (peer.to_owned(), ConnType::DEFAULT_CONN);
+        let mut sessions = SESSIONS.write().unwrap();
+        if let Some(session) = session {
+            sessions.insert(key, session);
+        } else {
+            sessions.remove(&key);
         }
     }
 

@@ -3,43 +3,63 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::{io, mem};
 
 pub struct Capturer {
-    inner: quartz::Capturer,
+    inner: Inner,
+    width: usize,
+    height: usize,
     frame: Arc<Mutex<Option<quartz::Frame>>>,
     saved_raw_data: Vec<u8>, // for faster compare and copy
+}
+
+enum Inner {
+    Stream(#[allow(dead_code)] quartz::Capturer),
+    External(quartz::ExternalCapturer),
 }
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
         let frame = Arc::new(Mutex::new(None));
+        let (width, height) = (display.width(), display.height());
 
         let f = frame.clone();
-        let inner = quartz::Capturer::new(
-            display.0,
-            display.width(),
-            display.height(),
-            quartz::PixelFormat::Argb8888,
-            Default::default(),
-            move |inner| {
-                if let Ok(mut f) = f.lock() {
-                    *f = Some(inner);
-                }
-            },
-        )
-        .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+        let on_frame = move |inner| {
+            if let Ok(mut f) = f.lock() {
+                *f = Some(inner);
+            }
+        };
+        // No fallback to the stream when the external capture fails: it would show the remote
+        // side what the application wants left out.
+        let inner = if let Some(capture) = quartz::external_capture() {
+            quartz::ExternalCapturer::new(capture, display.0.id(), width, height, on_frame)
+                .map(Inner::External)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::Other))?
+        } else {
+            quartz::Capturer::new(
+                display.0,
+                width,
+                height,
+                quartz::PixelFormat::Argb8888,
+                Default::default(),
+                on_frame,
+            )
+            .map(Inner::Stream)
+            .map_err(|_| io::Error::from(io::ErrorKind::Other))?
+        };
 
         Ok(Capturer {
             inner,
+            width,
+            height,
             frame,
             saved_raw_data: Vec::new(),
         })
     }
 
     pub fn width(&self) -> usize {
-        self.inner.width()
+        self.width
     }
 
     pub fn height(&self) -> usize {
-        self.inner.height()
+        self.height
     }
 }
 
@@ -61,7 +81,12 @@ impl crate::TraitCapturer for Capturer {
                         }))
                     }
 
-                    None => Err(io::ErrorKind::WouldBlock.into()),
+                    None => match &self.inner {
+                        Inner::External(capturer) if capturer.failed() => {
+                            Err(io::ErrorKind::Other.into())
+                        }
+                        _ => Err(io::ErrorKind::WouldBlock.into()),
+                    },
                 }
             }
 

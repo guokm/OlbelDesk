@@ -65,6 +65,7 @@ class MainFlutterWindow: NSWindow {
         // register self method handler
         let registrar = flutterViewController.registrar(forPlugin: "RustDeskPlugin")
         setMethodHandler(registrar: registrar)
+        BackgroundMode.shared.attach(messenger: registrar.messenger)
 
         RegisterGeneratedPlugins(registry: flutterViewController)
 
@@ -90,8 +91,35 @@ class MainFlutterWindow: NSWindow {
         super.awakeFromNib()
     }
 
+    private static var shortcutMonitorInstalled = false
+
+    private static func installRemoteShortcutMonitor() {
+        guard !shortcutMonitorInstalled else { return }
+        shortcutMonitorInstalled = true
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.modifierFlags.contains(.command),
+                  !event.modifierFlags.contains(.control),
+                  let keyWindow = NSApp.keyWindow,
+                  let mainWindow = NSApp.mainWindow,
+                  keyWindow !== mainWindow else {
+                return event
+            }
+            // Forward common editing chords to the remote window view instead of local AppKit menu.
+            let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if ["c", "v", "x", "z", "a", "s", "f"].contains(key) {
+                if let responder = keyWindow.firstResponder, responder is NSTextView {
+                    return event
+                }
+                keyWindow.contentViewController?.view.keyDown(with: event)
+                return nil
+            }
+            return event
+        }
+    }
+
     override public func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
         super.order(place, relativeTo: otherWin)
+        Self.installRemoteShortcutMonitor()
         hiddenWindowAtLaunch()
     }
 
@@ -167,6 +195,10 @@ class MainFlutterWindow: NSWindow {
         return true
     }
 
+    public func ensureRelativeMouseReleased() {
+        disableNativeRelativeMouseMode()
+    }
+
     private func disableNativeRelativeMouseMode() {
         assert(Thread.isMainThread, "disableNativeRelativeMouseMode must be called on the main thread")
         let state = RelativeMouseState.shared
@@ -214,6 +246,8 @@ class MainFlutterWindow: NSWindow {
                     result(nil)
                     break;
                 case "terminate":
+                    // The main window closed everything already.
+                    BackgroundMode.shared.quitConfirmed = true
                     NSApplication.shared.terminate(self)
                     result(nil)
                 case "canRecordAudio":

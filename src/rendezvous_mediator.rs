@@ -338,6 +338,7 @@ impl RendezvousMediator {
         }
         check_zombie();
         let server = new_server();
+        *crate::server::HOST_SERVER.lock().unwrap() = Arc::downgrade(&server);
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }

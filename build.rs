@@ -24,6 +24,18 @@ fn build_mac() {
         }
     }
     b.flag("-std=c++17").file(file).compile("macos");
+    let notice = "src/platform/macos_notice.mm";
+    cc::Build::new()
+        .flag("-std=c++17")
+        .flag("-fobjc-arc")
+        .file(notice)
+        .compile("macos_notice");
+    println!("cargo:rerun-if-changed={}", notice);
+    for framework in ["Cocoa", "CoreMedia", "CoreVideo", "IOSurface"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    // Missing before macOS 12.3, so it must not be required at launch.
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     println!("cargo:rerun-if-changed={}", file);
 }
 
@@ -95,7 +107,13 @@ fn load_brand_server() {
     const FILE: &str = "brand.local.env";
     println!("cargo:rerun-if-changed={FILE}");
     let file = std::fs::read_to_string(FILE).unwrap_or_default();
-    for name in ["OLBEL_SERVER", "OLBEL_SERVER_PUB_KEY", "OLBEL_WEBSOCKET"] {
+    for name in [
+        "OLBEL_SERVER",
+        "OLBEL_SERVER_PUB_KEY",
+        "OLBEL_WEBSOCKET",
+        "OLBEL_UPDATE_URL",
+        "OLBEL_UPDATE_PUB_KEY",
+    ] {
         println!("cargo:rerun-if-env-changed={name}");
         let value = std::env::var(name).unwrap_or_else(|_| {
             file.lines()

@@ -22,6 +22,12 @@ const kKeyTranslateMode = 'translate';
 const String kPlatformAdditionsIsWayland = "is_wayland";
 const String kPlatformAdditionsIsInstalled = "is_installed";
 const String kPlatformAdditionsIddImpl = "idd_impl";
+const String kOptionAutoPrivacyNotice = 'auto-privacy-notice';
+const String kOptionPrivacyNoticeText = 'privacy-notice-text';
+
+/// 'N': the user does not want promotions. Local, never sent anywhere.
+const String kOptionShowPromotions = 'olbel-show-promotions';
+
 const String kBrandWebsite = 'https://olbel.com';
 /// AGPL-3.0 requires offering the source of this modified build to whoever gets it.
 const String kBrandSourceUrl = 'https://github.com/guokm/OlbelDesk';

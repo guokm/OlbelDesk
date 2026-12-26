@@ -105,6 +105,41 @@ class CachedPeerData {
   }
 }
 
+enum SessionConnectionStage {
+  connecting,
+  authenticating,
+  waitingPeerAccept,
+  waitingFirstFrame,
+  connected,
+  networkFluctuating,
+  reconnecting,
+  failed,
+  ended;
+
+  String get label {
+    switch (this) {
+      case SessionConnectionStage.connecting:
+        return '正在连接';
+      case SessionConnectionStage.authenticating:
+        return '正在验证';
+      case SessionConnectionStage.waitingPeerAccept:
+        return '等待对方确认';
+      case SessionConnectionStage.waitingFirstFrame:
+        return '正在获取画面';
+      case SessionConnectionStage.connected:
+        return '连接成功';
+      case SessionConnectionStage.networkFluctuating:
+        return '网络波动';
+      case SessionConnectionStage.reconnecting:
+        return '正在重新连接';
+      case SessionConnectionStage.failed:
+        return '连接失败';
+      case SessionConnectionStage.ended:
+        return '会话已结束';
+    }
+  }
+}
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -120,8 +155,130 @@ class FfiModel with ChangeNotifier {
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
+  Timer? _countdownTicker;
   Timer? _restartReconnectDelayTimer;
-  var _reconnects = 1;
+  static const int maxReconnectAttempts = 8;
+  static const int maxReconnectDelaySeconds = 30;
+  static final Random _jitterRng = Random();
+  var _reconnectAttempts = 0;
+  bool _isFirstConnection = false;
+
+  static bool _neverConnected(String peerId) {
+    try {
+      final info = jsonDecode(bind.mainGetPeerSync(id: peerId))['info'];
+      return '${info?['platform'] ?? ''}'.isEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// On a new Windows or Linux computer, a Mac's Command key does what Control does there, so that
+  /// Command+C copies. Devices used before keep what they have, and the toolbar changes it.
+  void _mapCommandKeyOnce(SessionID sessionId, String platform) {
+    if (!isMacOS ||
+        !_isFirstConnection ||
+        parent.target?.connType != ConnType.defaultConn ||
+        !const {kPeerPlatformWindows, kPeerPlatformLinux}.contains(platform)) {
+      return;
+    }
+    _isFirstConnection = false;
+    const option = 'allow_swap_key';
+    if (bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option)) {
+      return;
+    }
+    bind.sessionToggleOption(sessionId: sessionId, value: option);
+    showToast('已将 ⌘ 与 Ctrl 对调，⌘C / ⌘V 可直接使用。可在工具栏的键盘菜单里关闭');
+  }
+  int _reconnectEpoch = 0;
+  bool _userCancelledReconnect = false;
+  bool _hasReceivedFirstFrame = false;
+  bool get hasReceivedFirstFrame => _hasReceivedFirstFrame;
+  final Rx<SessionConnectionStage> connectionStage =
+      SessionConnectionStage.connecting.obs;
+  final RxInt reconnectCountdownSec = 0.obs;
+  final RxInt reconnectAttemptDisplay = 0.obs;
+  final RxString stageReason = ''.obs;
+  int _highDelayTicks = 0;
+  int _goodDelayTicks = 0;
+
+  /// Computes bounded exponential backoff with ±25% random jitter.
+  static int computeJitteredBackoffSeconds(int attempt, {Random? rng}) {
+    final safeAttempt = attempt.clamp(0, 10);
+    final base = min(1 << safeAttempt, maxReconnectDelaySeconds);
+    final r = rng ?? _jitterRng;
+    final delta = (base * 0.25 * (r.nextDouble() * 2.0 - 1.0)).round();
+    return (base + delta).clamp(1, maxReconnectDelaySeconds);
+  }
+
+  void cancelReconnectTimer() {
+    _reconnectEpoch++;
+    _timer?.cancel();
+    _timer = null;
+    _countdownTicker?.cancel();
+    _countdownTicker = null;
+    _restartReconnectDelayTimer?.cancel();
+    _restartReconnectDelayTimer = null;
+    reconnectCountdownSec.value = 0;
+  }
+
+  void cancelReconnect() {
+    _userCancelledReconnect = true;
+    cancelReconnectTimer();
+    _reconnectAttempts = 0;
+    connectionStage.value = SessionConnectionStage.ended;
+    stageReason.value = '已取消自动重连';
+  }
+
+  final _sinceConnect = Stopwatch();
+
+  /// From starting to connect to the first picture on the screen.
+  int? firstRenderMs;
+
+  void noteConnectStarted() {
+    firstRenderMs = null;
+    _sinceConnect
+      ..reset()
+      ..start();
+  }
+
+  void noteFirstFrameReceived() {
+    if (_sinceConnect.isRunning) {
+      _sinceConnect.stop();
+      firstRenderMs = _sinceConnect.elapsedMilliseconds;
+    }
+    _hasReceivedFirstFrame = true;
+    connectionStage.value = SessionConnectionStage.connected;
+    stageReason.value = '';
+  }
+
+  void noteNetworkSample(int? delayMs, int? queueDepth) {
+    final stage = connectionStage.value;
+    if (stage != SessionConnectionStage.connected &&
+        stage != SessionConnectionStage.networkFluctuating) {
+      return;
+    }
+    final isBad = (delayMs != null && delayMs >= 300) ||
+        (queueDepth != null && queueDepth >= 10);
+    final isGood = (delayMs != null && delayMs < 180) &&
+        (queueDepth == null || queueDepth < 6);
+    if (isBad) {
+      _highDelayTicks++;
+      _goodDelayTicks = 0;
+      if (_highDelayTicks >= 3) {
+        connectionStage.value = SessionConnectionStage.networkFluctuating;
+        stageReason.value =
+            delayMs != null ? '延迟 ${delayMs}ms' : '视频缓冲升高';
+      }
+    } else if (isGood) {
+      _goodDelayTicks++;
+      _highDelayTicks = 0;
+      if (_goodDelayTicks >= 3 &&
+          stage == SessionConnectionStage.networkFluctuating) {
+        connectionStage.value = SessionConnectionStage.connected;
+        stageReason.value = '';
+      }
+    }
+  }
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
@@ -135,7 +292,10 @@ class FfiModel with ChangeNotifier {
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
+  final RxBool remoteMacNoAccessibility = false.obs;
+  final RxBool remoteMacLocked = false.obs;
 
+  Timer? _privacyFailedTimer;
   Timer? timerScreenshot;
 
   Rect? get rect => _rect;
@@ -192,7 +352,9 @@ class FfiModel with ChangeNotifier {
     if (displays.isEmpty) {
       return null;
     }
-    if (isPeerLinux) {
+    if (isPeerLinux ||
+        (_pi.platform == kPeerPlatformMacOS &&
+            _pi.currentDisplay == kAllDisplayValue)) {
       useDisplayScale = true;
     }
     int scale(int len, double s) {
@@ -267,8 +429,14 @@ class FfiModel with ChangeNotifier {
     _androidDocumentPickerInterruptedConnection = false;
     resetRestartReconnectState();
     clearPermissions();
+    remoteMacNoAccessibility.value = false;
+    remoteMacLocked.value = false;
     waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    _privacyFailedTimer?.cancel();
+    _privacyFailedTimer = null;
     timerScreenshot?.cancel();
+    timerScreenshot = null;
   }
 
   setConnectionType(
@@ -357,8 +525,29 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        cancelReconnectTimer();
+        _reconnectAttempts = 0;
+        reconnectAttemptDisplay.value = 0;
+        _userCancelledReconnect = false;
+        _offlineReconnectStartTime = null;
+        _highDelayTicks = 0;
+        _goodDelayTicks = 0;
+        connectionStage.value = waitForFirstImage.isTrue
+            ? SessionConnectionStage.waitingFirstFrame
+            : SessionConnectionStage.connected;
+        stageReason.value = '';
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
+        _isFirstConnection = _neverConnected(peerId);
+        // Record explicit connection timestamp so editing notes/prefs never resets "上次连接时间".
+        final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        bind.sessionPeerOption(
+          sessionId: sessionId,
+          name: 'last_connected_at',
+          value: nowSecs.toString(),
+        );
+        // Restore quality monitor preference after reconnect.
+        parent.target?.qualityMonitorModel.checkShowQualityMonitor(sessionId);
         resetRestartReconnectState();
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
@@ -928,10 +1117,13 @@ class FfiModel with ChangeNotifier {
     }
 
     if (type == 're-input-password') {
+      connectionStage.value = SessionConnectionStage.authenticating;
       wrongPasswordDialog(sessionId, dialogManager, type, title, text);
     } else if (type == 'input-2fa') {
+      connectionStage.value = SessionConnectionStage.authenticating;
       enter2FaDialog(sessionId, dialogManager);
     } else if (type == 'input-password') {
+      connectionStage.value = SessionConnectionStage.authenticating;
       enterPasswordDialog(sessionId, dialogManager);
     } else if (type == 'terminal-admin-login' ||
         type == 'terminal-admin-login-request-approval') {
@@ -965,6 +1157,7 @@ class FfiModel with ChangeNotifier {
       _restartReconnectDelayTimer = null;
       reconnect(dialogManager, sessionId, false);
     } else if (type == 'wait-remote-accept-nook') {
+      connectionStage.value = SessionConnectionStage.waitingPeerAccept;
       showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
       showOnBlockDialog(sessionId, type, title, text, dialogManager);
@@ -975,6 +1168,7 @@ class FfiModel with ChangeNotifier {
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
+      connectionStage.value = SessionConnectionStage.waitingFirstFrame;
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
       final hasRetry = evt['hasRetry'] == 'true';
@@ -984,6 +1178,10 @@ class FfiModel with ChangeNotifier {
       var hasRetry = evt['hasRetry'] == 'true';
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
+      }
+      if (_userCancelledReconnect ||
+          _reconnectAttempts >= maxReconnectAttempts) {
+        hasRetry = false;
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
@@ -1091,8 +1289,7 @@ class FfiModel with ChangeNotifier {
       if (noteAllowed && hasRetry) {
         final ffi = parent.target!;
         onSubmit = () async {
-          _timer?.cancel();
-          _timer = null;
+          cancelReconnect();
           await showConnEndAuditDialogCloseCanceled(
               ffi: ffi, type: type, title: title, text: text);
           closeConnection();
@@ -1101,17 +1298,49 @@ class FfiModel with ChangeNotifier {
       msgBox(sessionId, type, title, text, link, dialogManager,
           hasCancel: hasCancel,
           reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null,
-          onSubmit: onSubmit);
+          reconnectCountdown: hasRetry ? reconnectCountdownSec : null,
+          onSubmit: onSubmit,
+          onCancelReconnect: hasRetry ? cancelReconnect : null,
+          peerId: parent.target?.id ?? '',
+          transport: parent.target?.qualityMonitorModel.data.transport ??
+              (isWeb ? 'Web' : '未知'),
+          platform: _pi.platform.isNotEmpty ? _pi.platform : '未知',
+          appVersion: version);
     }
-    _timer?.cancel();
-    if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
-        reconnect(dialogManager, sessionId, false);
+    cancelReconnectTimer();
+    final epoch = _reconnectEpoch;
+    if (hasRetry && !_userCancelledReconnect) {
+      final delay = computeJitteredBackoffSeconds(_reconnectAttempts);
+      _reconnectAttempts += 1;
+      reconnectAttemptDisplay.value = _reconnectAttempts;
+      reconnectCountdownSec.value = delay;
+      connectionStage.value = SessionConnectionStage.reconnecting;
+      stageReason.value = text;
+      _countdownTicker = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (epoch != _reconnectEpoch || _userCancelledReconnect) {
+          t.cancel();
+          return;
+        }
+        final left = reconnectCountdownSec.value - 1;
+        reconnectCountdownSec.value = left < 0 ? 0 : left;
+        if (left <= 0) t.cancel();
       });
-      _reconnects *= 2;
+      _timer = Timer(Duration(seconds: delay), () {
+        if (epoch == _reconnectEpoch &&
+            !_userCancelledReconnect &&
+            parent.target?.closed != true) {
+          reconnect(dialogManager, sessionId, false);
+        }
+      });
     } else {
-      _reconnects = 1;
+      final lower = text.toLowerCase();
+      connectionStage.value =
+          (lower.contains('manually') || lower.contains('rejected'))
+              ? SessionConnectionStage.ended
+              : SessionConnectionStage.failed;
+      stageReason.value = text;
+      _reconnectAttempts = 0;
+      reconnectAttemptDisplay.value = 0;
       _offlineReconnectStartTime = null;
     }
   }
@@ -1129,6 +1358,14 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    // Cancel any pending auto-reconnect timer so manual retry never tears down a live session.
+    cancelReconnectTimer();
+    _userCancelledReconnect = false;
+    connectionStage.value = _hasReceivedFirstFrame
+        ? SessionConnectionStage.reconnecting
+        : SessionConnectionStage.connecting;
+    parent.target?.qualityMonitorModel.resetSamples();
+    noteConnectStarted();
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1138,8 +1375,13 @@ class FfiModel with ChangeNotifier {
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
-    dialogManager.showLoading(translate('Connecting...'),
-        onCancel: closeConnection);
+    // Preserve last decoded frame visibly on transient drops instead of blocking it with a modal spinner.
+    if (!_hasReceivedFirstFrame) {
+      dialogManager.showLoading(translate('Connecting...'), onCancel: () {
+        cancelReconnect();
+        closeConnection();
+      });
+    }
   }
 
   Future<void> showRelayHintDialog(
@@ -1236,7 +1478,9 @@ class FfiModel with ChangeNotifier {
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
-    Future.delayed(Duration(milliseconds: 3000), () {
+    _privacyFailedTimer?.cancel();
+    _privacyFailedTimer = Timer(Duration(milliseconds: 3000), () {
+      if (parent.target?.closed == true) return;
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -1389,6 +1633,10 @@ class FfiModel with ChangeNotifier {
     _pi.username = evt['username'];
     _pi.hostname = evt['hostname'];
     _pi.platform = evt['platform'];
+    if (_isFirstConnection) {
+      final sid = parent.target?.sessionId;
+      if (sid != null) _mapCommandKeyOnce(sid, _pi.platform);
+    }
     _pi.sasEnabled = evt['sas_enabled'] == 'true';
     final currentDisplay = int.parse(evt['current_display']);
     if (_pi.primaryDisplay == kInvalidDisplayIndex) {
@@ -1470,7 +1718,6 @@ class FfiModel with ChangeNotifier {
             () => parent.target?._applyPendingMonitorRestore());
       }
       if (displays.isNotEmpty) {
-        _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
         waitForFirstImage.value = true;
@@ -1496,6 +1743,7 @@ class FfiModel with ChangeNotifier {
       if (platformAdditions != null && platformAdditions != '') {
         try {
           _pi.platformAdditions = json.decode(platformAdditions);
+          _syncMacOSRemoteDiagnostics();
         } catch (e) {
           debugPrint('Failed to decode platformAdditions $e');
         }
@@ -1779,6 +2027,17 @@ class FfiModel with ChangeNotifier {
 
     cachedPeerData.peerInfo['platform_additions'] =
         json.encode(_pi.platformAdditions);
+    _syncMacOSRemoteDiagnostics();
+  }
+
+  void _syncMacOSRemoteDiagnostics() {
+    final pa = _pi.platformAdditions;
+    if (pa.containsKey('macos_accessibility')) {
+      remoteMacNoAccessibility.value = pa['macos_accessibility'] == false;
+    }
+    if (pa.containsKey('macos_locked')) {
+      remoteMacLocked.value = pa['macos_locked'] == true;
+    }
   }
 
   handleFollowCurrentDisplay(
@@ -2410,13 +2669,37 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
+  Size? _lastObservedViewSize;
+  double? _lastObservedDpr;
+  int _updateViewStyleGen = 0;
+
+  updateViewStyle(
+      {refreshMousePos = true,
+      notify = true,
+      Size? viewSize,
+      double? devicePixelRatio}) async {
+    final gen = ++_updateViewStyleGen;
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null) {
+    if (style == null || gen != _updateViewStyleGen) {
       return;
     }
 
-    updateSize();
+    if (viewSize != null && viewSize.width > 0 && viewSize.height > 0) {
+      _lastObservedViewSize = viewSize;
+      _size = viewSize;
+    } else if (_lastObservedViewSize != null &&
+        _lastObservedViewSize!.width > 0 &&
+        _lastObservedViewSize!.height > 0) {
+      _size = _lastObservedViewSize!;
+    } else {
+      updateSize();
+    }
+    final liveDpr = (devicePixelRatio != null && devicePixelRatio > 0)
+        ? devicePixelRatio
+        : (_lastObservedDpr ?? ui.window.devicePixelRatio);
+    if (devicePixelRatio != null && devicePixelRatio > 0) {
+      _lastObservedDpr = devicePixelRatio;
+    }
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
     final viewStyle = ViewStyle(
@@ -2433,7 +2716,7 @@ class CanvasModel with ChangeNotifier {
     // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
     // rest of the ViewStyle fields are unchanged.
     if (_lastViewStyle == viewStyle &&
-        _devicePixelRatio == ui.window.devicePixelRatio &&
+        _devicePixelRatio == liveDpr &&
         style != kRemoteViewStyleCustom) {
       return;
     }
@@ -2447,6 +2730,7 @@ class CanvasModel with ChangeNotifier {
     if (style == kRemoteViewStyleCustom) {
       try {
         _scale = await getSessionCustomScale(sessionId);
+        if (gen != _updateViewStyleGen) return;
       } catch (e, stack) {
         debugPrint('Error in getSessionCustomScale: $e');
         debugPrintStack(stackTrace: stack);
@@ -2454,7 +2738,7 @@ class CanvasModel with ChangeNotifier {
       }
     }
 
-    _devicePixelRatio = ui.window.devicePixelRatio;
+    _devicePixelRatio = liveDpr;
     if (kIgnoreDpi) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
@@ -2725,10 +3009,19 @@ class CanvasModel with ChangeNotifier {
 
     scrollPixel.clamp(Vector2.zero(), max);
 
+    // Keep scroll ratio in [0.0, 1.0] to match updateScrollPercent() and
+    // InputModel._handlePointerDevicePos().
     var scrollPixelPercent = scrollPixel.clone();
-
-    scrollPixelPercent.divide(max);
-    scrollPixelPercent.scale(100.0);
+    if (max.x > 0) {
+      scrollPixelPercent.x /= max.x;
+    } else {
+      scrollPixelPercent.x = 0.0;
+    }
+    if (max.y > 0) {
+      scrollPixelPercent.y /= max.y;
+    } else {
+      scrollPixelPercent.y = 0.0;
+    }
 
     setScrollPercent(scrollPixelPercent.x, scrollPixelPercent.y);
     pushScrollPositionToUI(scrollPixel.x, scrollPixel.y);
@@ -3921,10 +4214,69 @@ class CursorModel with ChangeNotifier {
 class QualityMonitorData {
   String? speed;
   String? fps;
+  List<String> get displayRates => fps?.trim().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList() ?? const [];
+  String get fpsLabel {
+    final rates = displayRates;
+    if (rates.isEmpty) return '';
+    if (rates.length == 1) return '${rates.first} fps';
+    return List.generate(rates.length, (i) => '#${i + 1}  ${rates[i]} fps').join('   ');
+  }
   String? delay;
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  String? queueDepth;
+  String? droppedFrames;
+  String? connectMs;
+  String? firstFrameMs;
+  String? decodeMs;
+  String? decodeFps;
+  String? keyframeRequests;
+  String? reconnectCount;
+  String? jitterMs;
+  String? transport;
+  String? qualityMode;
+  String? encodeMs;
+  String? serverFps;
+  int? _lastDelaySample;
+  double _jitterEwma = 0;
+
+  /// JSON from src/client/connect_stages.rs.
+  String stages = '';
+  int? firstRenderMs;
+
+  List<(String, int)> get connectSteps {
+    if (stages.isEmpty) return const [];
+    try {
+      final m = jsonDecode(stages) as Map;
+      return [
+        for (final (key, label) in const [
+          ('dns', '域名解析'),
+          ('signal', '连接信令服务器'),
+          ('peer', '等待对方响应'),
+          ('relay', '建立中继和加密'),
+          ('login', '身份验证'),
+        ])
+          if (m[key] is int) (label, m[key] as int)
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// For the report. Measured values only, "未测到" where there is none.
+  List<String> get reportLines {
+    String v(String? s, [String unit = '']) =>
+        s == null || s.isEmpty ? '未测到' : '$s$unit';
+    return [
+      '延迟: ${v(delay, 'ms')}，抖动: ${v(jitterMs, 'ms')}，网速: ${v(speed)}',
+      '帧率: ${v(fpsLabel)}，解码: ${v(decodeFps, 'fps')}，编码器: ${v(codecFormat)}',
+      '编码耗时: ${v(encodeMs, 'ms')}，解码耗时: ${v(decodeMs, 'ms')}，目标码率: ${v(targetBitrate, 'kbps')}',
+      '队列: ${v(queueDepth)}，丢帧: ${v(droppedFrames)}，关键帧请求: ${v(keyframeRequests)}',
+      '建立连接: ${v(connectMs, 'ms')}（${connectSteps.map((s) => '${s.$1} ${s.$2}ms').join('，')}）',
+      '首帧接收: ${v(firstFrameMs, 'ms')}，首次显示: ${v(firstRenderMs?.toString(), 'ms')}，重连: ${v(reconnectCount)} 次',
+    ];
+  }
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3932,7 +4284,25 @@ class QualityMonitorModel with ChangeNotifier {
 
   QualityMonitorModel(this.parent);
   var _show = false;
-  final _data = QualityMonitorData();
+  bool _disposed = false;
+  var _data = QualityMonitorData();
+
+  void resetSamples() {
+    _data = QualityMonitorData();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
 
   bool get show => _show;
   QualityMonitorData get data => _data;
@@ -3971,15 +4341,15 @@ class QualityMonitorModel with ChangeNotifier {
           final currentDisplay = pi.currentDisplay;
           if (currentDisplay != kAllDisplayValue) {
             final fps2 = fps[currentDisplay.toString()];
-            if (fps2 != null) {
-              _data.fps = fps2.toString();
-            }
-          } else if (fps.isNotEmpty) {
+            _data.fps = fps2?.toString();
+          } else if (fps.isNotEmpty && pi.displays.isNotEmpty) {
             final fpsList = [];
             for (var i = 0; i < pi.displays.length; i++) {
-              fpsList.add((fps[i.toString()] ?? 0).toString());
+              fpsList.add((fps[i.toString()] ?? '—').toString());
             }
             _data.fps = fpsList.join(' ');
+          } else {
+            _data.fps = null;
           }
         } else {
           _data.fps = null;
@@ -3987,6 +4357,15 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
         _data.delay = evt['delay'];
+        final curDelay = int.tryParse(evt['delay']);
+        if (curDelay != null) {
+          if (_data._lastDelaySample != null) {
+            final diff = (curDelay - _data._lastDelaySample!).abs();
+            _data._jitterEwma += (diff - _data._jitterEwma) / 16.0;
+            _data.jitterMs = _data._jitterEwma.round().toString();
+          }
+          _data._lastDelaySample = curDelay;
+        }
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -3999,6 +4378,60 @@ class QualityMonitorModel with ChangeNotifier {
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
       }
+      if (evt.containsKey('queue_depth') &&
+          (evt['queue_depth'] as String).isNotEmpty) {
+        _data.queueDepth = evt['queue_depth'];
+      }
+      if (evt.containsKey('dropped_frames') &&
+          (evt['dropped_frames'] as String).isNotEmpty) {
+        _data.droppedFrames = evt['dropped_frames'];
+      }
+      if (evt.containsKey('connect_ms') &&
+          (evt['connect_ms'] as String).isNotEmpty) {
+        _data.connectMs = evt['connect_ms'];
+      }
+      if (evt['stages'] is String) _data.stages = evt['stages'];
+      _data.firstRenderMs = parent.target?.ffiModel.firstRenderMs;
+      if (evt.containsKey('first_frame_ms') &&
+          (evt['first_frame_ms'] as String).isNotEmpty) {
+        _data.firstFrameMs = evt['first_frame_ms'];
+      }
+      if (evt.containsKey('decode_ms') &&
+          (evt['decode_ms'] as String).isNotEmpty) {
+        _data.decodeMs = evt['decode_ms'];
+      }
+      if (evt.containsKey('decode_fps') &&
+          (evt['decode_fps'] as String).isNotEmpty) {
+        _data.decodeFps = evt['decode_fps'];
+      }
+      if (evt.containsKey('keyframe_requests') &&
+          (evt['keyframe_requests'] as String).isNotEmpty) {
+        _data.keyframeRequests = evt['keyframe_requests'];
+      }
+      if (evt.containsKey('reconnect_count') &&
+          (evt['reconnect_count'] as String).isNotEmpty) {
+        _data.reconnectCount = evt['reconnect_count'];
+      }
+      if (evt.containsKey('transport') &&
+          (evt['transport'] as String).isNotEmpty) {
+        _data.transport = evt['transport'];
+      }
+      if (evt.containsKey('quality_mode') &&
+          (evt['quality_mode'] as String).isNotEmpty) {
+        _data.qualityMode = evt['quality_mode'];
+      }
+      if (evt.containsKey('encode_ms') &&
+          (evt['encode_ms'] as String).isNotEmpty) {
+        _data.encodeMs = evt['encode_ms'];
+      }
+      if (evt.containsKey('server_fps') &&
+          (evt['server_fps'] as String).isNotEmpty) {
+        _data.serverFps = evt['server_fps'];
+      }
+      parent.target?.ffiModel.noteNetworkSample(
+        int.tryParse(_data.delay ?? ''),
+        int.tryParse(_data.queueDepth ?? ''),
+      );
       notifyListeners();
     } catch (e) {
       //
@@ -4061,6 +4494,7 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  StreamSubscription<EventToUI>? _eventSub;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4154,6 +4588,7 @@ class FFI {
     List<int>? displays,
     String loginMethod = '',
   }) {
+    ffiModel.noteConnectStarted();
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4269,7 +4704,8 @@ class FFI {
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
-    stream.listen((message) {
+    _eventSub?.cancel();
+    _eventSub = stream.listen((message) {
       if (closed) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
@@ -4405,6 +4841,8 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    _eventSub?.cancel();
+    _eventSub = null;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

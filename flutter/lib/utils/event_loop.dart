@@ -28,10 +28,13 @@ abstract class BaseEvent<EventType, Data> {
 abstract class BaseEventLoop<EventType, Data> {
   final List<BaseEvent<EventType, Data>> _evts = [];
   Timer? _timer;
+  bool _closed = false;
 
   List<BaseEvent<EventType, Data>> get evts => _evts;
 
   Future<void> onReady() async {
+    _closed = false;
+    _timer?.cancel();
     // Poll every 100ms.
     _timer = Timer.periodic(Duration(milliseconds: 100), _handleTimer);
   }
@@ -53,7 +56,7 @@ abstract class BaseEventLoop<EventType, Data> {
       _timer = null;
       // Handle the logic.
       await onEventsStartConsuming();
-      while (_evts.isNotEmpty) {
+      while (_evts.isNotEmpty && !_closed) {
         final evt = _evts.first;
         _evts.remove(evt);
         await onPreConsume(evt);
@@ -61,12 +64,17 @@ abstract class BaseEventLoop<EventType, Data> {
         await onPostConsume(evt);
       }
       await onEventsClear();
+      // Closed while an event was handled: a new timer would run forever.
+      if (_closed) return;
       // Now events are all processed.
       _timer = Timer.periodic(Duration(milliseconds: 100), _handleTimer);
   }
 
   Future<void> close() async {
+    _closed = true;
     _timer?.cancel();
+    _timer = null;
+    _evts.clear();
   }
 
   void pushEvent(BaseEvent<EventType, Data> evt) {

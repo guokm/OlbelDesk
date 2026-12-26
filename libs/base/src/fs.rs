@@ -41,6 +41,9 @@ pub mod download;
 #[cfg(test)]
 #[path = "fs/download_tests.rs"]
 mod download_tests;
+#[cfg(test)]
+#[path = "fs/transfer_tests.rs"]
+mod transfer_tests;
 
 pub fn get_next_job_id() -> i32 {
     NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst)
@@ -926,10 +929,12 @@ impl TransferJob {
                     bail!("Wrong file number");
                 }
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
-                    self.modify_time();
+                    // Written out before it gets its name and time. Not forced onto the disk: that
+                    // took some 6 ms for each of a thousand small files.
                     if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-                        file.sync_all().await?;
+                        file.flush().await?;
                     }
+                    self.modify_time();
                     self.file_num = block.file_num;
                     let entry = &self.files[file_num];
                     let (path, digest_path) = if self.r#type == JobType::Printer {
@@ -1384,7 +1389,7 @@ impl TransferJob {
         if self.is_download() {
             self.confirm_download(r);
             // Open receiver resume streams in write() so validation errors reach the caller.
-            if matches!(r.union, Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) if offset > 0) {
+            if confirmed_offset(r).is_some_and(|offset| offset > 0) {
                 return true;
             }
         }
@@ -1404,11 +1409,12 @@ impl TransferJob {
                         self.set_file_confirmed(true);
                     }
                 }
-                Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => {
+                Some(file_transfer_send_confirm_request::Union::OffsetBlk(_)) => {
+                    let offset = confirmed_offset(r).unwrap_or(0);
                     self.set_file_confirmed(true);
                     // If offset is greater than 0, we need to seek to the offset
                     if offset > 0 {
-                        self.set_stream_offset(r.file_num as usize, offset as u64)
+                        self.set_stream_offset(r.file_num as usize, offset)
                             .await;
                     }
                 }
@@ -1726,6 +1732,30 @@ pub enum DigestCheckResult {
 }
 
 #[inline]
+/// Where a confirmation starts the file, `None` when it does not.
+pub fn confirmed_offset(r: &FileTransferSendConfirmRequest) -> Option<u64> {
+    match r.union {
+        Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => {
+            Some((offset as u64).max(r.offset64))
+        }
+        _ => None,
+    }
+}
+
+/// A confirmation to start the file at `offset`.
+pub fn confirm_at(id: i32, file_num: i32, offset: u64) -> FileTransferSendConfirmRequest {
+    let short = (offset <= u32::MAX as u64).then_some(offset as u32);
+    FileTransferSendConfirmRequest {
+        id,
+        file_num,
+        union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
+            short.unwrap_or(0),
+        )),
+        offset64: if short.is_none() { offset } else { 0 },
+        ..Default::default()
+    }
+}
+
 pub fn is_write_need_confirmation(
     is_resume: bool,
     file_path: &str,

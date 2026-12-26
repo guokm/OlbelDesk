@@ -193,7 +193,8 @@ impl UserDelay {
             return fps;
         }
         self.startup_good_samples += 1;
-        if self.startup_good_samples < 2 {
+        let required_clean = if excess < 30 { 1 } else { 2 };
+        if self.startup_good_samples < required_clean {
             return fps;
         }
         self.startup_good_samples = 0;
@@ -294,7 +295,11 @@ pub struct VideoQoS {
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
+    encode_ms_x10: u16,
     adjust_ratio_instant: Instant,
+    last_reduction_instant: Option<Instant>,
+    congestion_ceiling_ratio: Option<(f32, Instant)>,
+    max_bitrate_cap_kbps: u32,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
@@ -309,12 +314,34 @@ impl Default for VideoQoS {
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
+            encode_ms_x10: 0,
             adjust_ratio_instant: Instant::now(),
+            last_reduction_instant: None,
+            congestion_ceiling_ratio: None,
+            max_bitrate_cap_kbps: 0,
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
         }
+    }
+}
+
+pub const TEST_DELAY_TELEMETRY_MAGIC: i64 = 0x4F4C_4245;
+
+pub fn pack_test_delay_telemetry(server_fps: u32, encode_ms_x10: u16) -> i64 {
+    (TEST_DELAY_TELEMETRY_MAGIC << 32)
+        | (((server_fps.min(0xFFFF)) as i64) << 16)
+        | (encode_ms_x10 as i64)
+}
+
+pub fn unpack_test_delay_telemetry(time: i64) -> Option<(u32, f32)> {
+    if (time >> 32) == TEST_DELAY_TELEMETRY_MAGIC {
+        let server_fps = ((time >> 16) & 0xFFFF) as u32;
+        let encode_ms_x10 = (time & 0xFFFF) as u16;
+        Some((server_fps, encode_ms_x10 as f32 / 10.0))
+    } else {
+        None
     }
 }
 
@@ -432,6 +459,19 @@ impl VideoQoS {
         }
     }
 
+    pub fn record_encode_ms(&mut self, ms: f32) {
+        let cur = (ms.max(0.0) * 10.0).round().min(u16::MAX as f32) as u16;
+        if self.encode_ms_x10 == 0 {
+            self.encode_ms_x10 = cur;
+        } else {
+            self.encode_ms_x10 = ((self.encode_ms_x10 as u32 * 4 + cur as u32) / 5) as u16;
+        }
+    }
+
+    pub fn encode_ms_x10(&self) -> u16 {
+        self.encode_ms_x10
+    }
+
     pub fn user_image_quality(&mut self, id: i32, image_quality: i32) {
         let convert_quality = |q: i32| -> Quality {
             if q == ImageQuality::Balanced.value() {
@@ -445,6 +485,14 @@ impl VideoQoS {
                 Quality::Custom(b.clamp(BR_MIN, BR_MAX))
             }
         };
+
+        // Optional wire-compatible bandwidth cap packed in bits 20..30 (64 kbps units).
+        let cap_64k = ((image_quality >> 20) & 0x7FF).max(0) as u32;
+        if image_quality > 0 && cap_64k > 0 {
+            self.max_bitrate_cap_kbps = cap_64k * 64;
+        } else {
+            self.max_bitrate_cap_kbps = 0;
+        }
 
         let quality = Some((hbb_common::get_time(), convert_quality(image_quality)));
         if let Some(user) = self.users.get_mut(&id) {
@@ -763,25 +811,45 @@ impl VideoQoS {
         };
 
         let min = self.min_ratio();
-        let max = target_ratio * MAX_BR_MULTIPLE;
+        let mut max = target_ratio * MAX_BR_MULTIPLE;
+        if self.max_bitrate_cap_kbps > 0 && current_bitrate > 0 && current_ratio > 0.0 {
+            let cap_ratio = self.max_bitrate_cap_kbps as f32 * current_ratio / current_bitrate as f32;
+            max = max.min(cap_ratio.max(min));
+        }
+
+        let now = self.now();
+        if let Some((_, at)) = self.congestion_ceiling_ratio {
+            if now.saturating_duration_since(at) > Duration::from_secs(30) {
+                self.congestion_ceiling_ratio = None;
+            }
+        }
 
         let mut v = current_ratio;
 
         // Three bad replies in a row confirm congestion; with a bitrate-targeted
         // encoder the bitrate is then the only thing that drains the queue, so it
-        // comes down hard.  Increases need every viewer below the threshold.
+        // comes down hard.  Increases need every viewer below the threshold AND
+        // must respect the post-cut hold-down window to stop sawtooth oscillation.
+        let in_hold_down = self
+            .last_reduction_instant
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(9));
         if let Some(factor) = reduction {
             v = current_ratio * factor;
-        } else if max_delay < 50 {
-            if dynamic_screen {
+            self.last_reduction_instant = Some(now);
+            self.congestion_ceiling_ratio = Some((current_ratio * 0.90, now));
+        } else if !in_hold_down && dynamic_screen {
+            let above_ceiling_probe = self
+                .congestion_ceiling_ratio
+                .is_some_and(|(ceiling, _)| current_ratio >= ceiling * 0.85);
+            if above_ceiling_probe {
+                v = current_ratio * 1.05;
+            } else if max_delay < 50 {
                 v = current_ratio * 1.15;
-            }
-        } else if max_delay < 100 {
-            if dynamic_screen {
+            } else if max_delay < 100 {
                 v = current_ratio * 1.1;
+            } else {
+                v = current_ratio * 1.05;
             }
-        } else if dynamic_screen {
-            v = current_ratio * 1.05;
         }
 
         // Limit quality increase rate for better stability
@@ -967,6 +1035,30 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn test_delay_telemetry_roundtrip_and_stock_compat() {
+        let packed = pack_test_delay_telemetry(30, 125);
+        assert_eq!(unpack_test_delay_telemetry(packed), Some((30, 12.5)));
+        assert_eq!(unpack_test_delay_telemetry(0), None);
+    }
+
+    #[test]
+    fn post_cut_hold_down_prevents_immediate_bitrate_rebound() {
+        let mut qos = VideoQoS::default();
+        qos.users.insert(1, UserData::default());
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        let base = Instant::now();
+        qos.test_now = Some(base);
+        qos.ratio = 1.0;
+        qos.last_reduction_instant = Some(base);
+        if let Some(u) = qos.users.get_mut(&1) {
+            u.delay.delay_history.push_back(10);
+        }
+        qos.test_now = Some(base + Duration::from_secs(3));
+        qos.adjust_ratio(true);
+        assert!((qos.ratio - 1.0).abs() < 1e-4, "must hold down inside 9s window");
     }
 
     mod adaptation;

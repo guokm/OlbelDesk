@@ -729,6 +729,19 @@ class RustdeskImpl {
     throw UnimplementedError("sessionAddJob");
   }
 
+  Future<String> sessionSendClipboard(
+      {required UuidValue sessionId, dynamic hint}) {
+    throw UnimplementedError("sessionSendClipboard");
+  }
+
+  Future<void> sessionPauseJob(
+      {required UuidValue sessionId,
+      required int actId,
+      required bool isRemote,
+      dynamic hint}) {
+    throw UnimplementedError("sessionPauseJob");
+  }
+
   Future<void> sessionResumeJob(
       {required UuidValue sessionId,
       required int actId,

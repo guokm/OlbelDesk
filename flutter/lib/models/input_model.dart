@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/main.dart';
@@ -412,6 +413,62 @@ class InputModel {
 
   // trackpad
   var _trackpadLastDelta = Offset.zero;
+  var _trackpadVelocity = Offset.zero;
+  Map<String, dynamic>? _pendingMoveEvt;
+  Offset? _pendingMoveOffset;
+  bool _pendingMoveEdgeScroll = false;
+  bool _moveFrameScheduled = false;
+  int? _lastSentMoveX;
+  int? _lastSentMoveY;
+  String? _lastSentMoveMods;
+
+  void _enqueuePendingMouseMove(
+      Map<String, dynamic> evt, Offset pos, bool edgeScroll) {
+    _pendingMoveEvt = evt;
+    _pendingMoveOffset = pos;
+    _pendingMoveEdgeScroll = edgeScroll;
+    if (!_moveFrameScheduled) {
+      _moveFrameScheduled = true;
+      SchedulerBinding.instance.scheduleFrameCallback((_) {
+        _moveFrameScheduled = false;
+        _flushPendingMouseMove();
+      });
+    }
+  }
+
+  void _flushPendingMouseMove() {
+    final evt = _pendingMoveEvt;
+    final pos = _pendingMoveOffset;
+    final edgeScroll = _pendingMoveEdgeScroll;
+    _pendingMoveEvt = null;
+    _pendingMoveOffset = null;
+    _pendingMoveEdgeScroll = false;
+    if (evt == null || pos == null) return;
+    final evtToPeer = processEventToPeer(evt, pos, edgeScroll: edgeScroll);
+    if (evtToPeer == null) return;
+    final x = int.tryParse(evtToPeer['x']?.toString() ?? '');
+    final y = int.tryParse(evtToPeer['y']?.toString() ?? '');
+    final mods =
+        '${evtToPeer['alt']},${evtToPeer['ctrl']},${evtToPeer['shift']},${evtToPeer['command']}';
+    if (x != null &&
+        y != null &&
+        x == _lastSentMoveX &&
+        y == _lastSentMoveY &&
+        mods == _lastSentMoveMods) {
+      return;
+    }
+    _lastSentMoveX = x;
+    _lastSentMoveY = y;
+    _lastSentMoveMods = mods;
+    bind.sessionSendMouse(
+        sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
+  }
+
+  void _resetMoveDedupe() {
+    _lastSentMoveX = null;
+    _lastSentMoveY = null;
+    _lastSentMoveMods = null;
+  }
   var _stopFling = true;
   var _fling = false;
   Timer? _flingTimer;
@@ -1424,17 +1481,14 @@ class InputModel {
       // flutter may emit move event if one button is pressed and another button
       // is pressing or releasing.
       if (evt.buttons != _lastButtons) {
-        // For simplicity
-        // Just consider 3 - 1 ((Left + Right buttons) - Left button)
-        // Do not consider 2 - 1 (Right button - Left button)
-        // or 6 - 5 ((Right + Mid buttons) - (Left + Mid buttons))
-        // and so on
-        buttons = evt.buttons - _lastButtons;
-        if (buttons > 0) {
+        final added = evt.buttons & ~_lastButtons;
+        final removed = _lastButtons & ~evt.buttons;
+        if (added != 0) {
           type = _kMouseEventDown;
-        } else {
+          buttons = added;
+        } else if (removed != 0) {
           type = _kMouseEventUp;
-          buttons = -buttons;
+          buttons = removed;
         }
       }
     } else {
@@ -1539,16 +1593,24 @@ class InputModel {
   }
 
   void releaseHeldKeys() {
+    _flushPendingMouseMove();
+    _resetMoveDedupe();
     toReleaseKeys.release(handleKeyEvent);
     if (keyboardPerm) {
       _maskLostRawWinRelease();
       _maskLostRawAltRelease();
     }
     toReleaseRawKeys.release(handleRawKeyEvent);
+    toReleaseKeys.reset();
+    toReleaseRawKeys.reset();
     resetModifiers();
   }
 
   void enterOrLeave(bool enter) {
+    _flushPendingMouseMove();
+    _resetMoveDedupe();
+    _trackpadScrollUnsent = Offset.zero;
+    _trackpadVelocity = Offset.zero;
     toReleaseKeys.release(handleKeyEvent);
     _maskLostRawWinRelease();
     toReleaseRawKeys.release(handleRawKeyEvent);
@@ -1723,8 +1785,14 @@ class InputModel {
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
-            edgeScroll: useEdgeScroll);
+        final evt = _getMouseEvent(e, _kMouseEventMove);
+        if (evt['type'] == _kMouseEventMove) {
+          _enqueuePendingMouseMove(evt, canvasPosition, useEdgeScroll);
+        } else {
+          _flushPendingMouseMove();
+          _resetMoveDedupe();
+          handleMouse(evt, canvasPosition, edgeScroll: useEdgeScroll);
+        }
       }
     }
   }
@@ -1763,24 +1831,15 @@ class InputModel {
     }
     delta = _filterTrackpadDeltaAxis(delta);
     _trackpadLastDelta = delta;
+    _trackpadVelocity = _trackpadVelocity * 0.6 + delta * 0.4;
 
-    var x = delta.dx.toInt();
-    var y = delta.dy.toInt();
-    if (peerPlatform == kPeerPlatformLinux) {
-      _trackpadScrollUnsent += (delta * _trackpadAdjustPeerLinux);
-      x = _trackpadScrollUnsent.dx.truncate();
-      y = _trackpadScrollUnsent.dy.truncate();
-      _trackpadScrollUnsent -= Offset(x.toDouble(), y.toDouble());
-    } else {
-      if (x == 0 && y == 0) {
-        final thr = 0.1;
-        if (delta.dx.abs() > delta.dy.abs()) {
-          x = delta.dx > thr ? 1 : (delta.dx < -thr ? -1 : 0);
-        } else {
-          y = delta.dy > thr ? 1 : (delta.dy < -thr ? -1 : 0);
-        }
-      }
-    }
+    final adjusted = peerPlatform == kPeerPlatformLinux
+        ? (delta * _trackpadAdjustPeerLinux)
+        : delta;
+    _trackpadScrollUnsent += adjusted;
+    final x = _trackpadScrollUnsent.dx.truncate();
+    final y = _trackpadScrollUnsent.dy.truncate();
+    _trackpadScrollUnsent -= Offset(x.toDouble(), y.toDouble());
     if (x != 0 || y != 0) {
       if (peerPlatform == kPeerPlatformAndroid) {
         handlePointerEvent('touch', kMouseEventTypePanUpdate,
@@ -1825,19 +1884,19 @@ class InputModel {
         return;
       }
 
-      final d = 0.97;
+      final d = 0.90;
       x *= d;
       y *= d;
 
-      // Try set delta (x,y) and delay.
-      var dx = x.toInt();
-      var dy = y.toInt();
+      // Try set delta (x,y) and delay (~60Hz).
+      var dx = x.truncate();
+      var dy = y.truncate();
       if (parent.target?.ffiModel.pi.platform == kPeerPlatformLinux) {
-        dx = (x * _trackpadAdjustPeerLinux).toInt();
-        dy = (y * _trackpadAdjustPeerLinux).toInt();
+        dx = (x * _trackpadAdjustPeerLinux).truncate();
+        dy = (y * _trackpadAdjustPeerLinux).truncate();
       }
 
-      var delay = _flingBaseDelay;
+      var delay = 16;
 
       if (dx == 0 && dy == 0) {
         _fling = false;
@@ -1852,16 +1911,12 @@ class InputModel {
   }
 
   void waitLastFlingDone() {
-    if (_fling) {
-      _stopFling = true;
-    }
-    for (var i = 0; i < 5; i++) {
-      if (!_fling) {
-        break;
-      }
-      sleep(Duration(milliseconds: 10));
-    }
+    // Never sleep on the Dart UI thread: cancelling the timer stops any active
+    // fling immediately without blocking frame rendering.
+    _stopFling = true;
+    _fling = false;
     _flingTimer?.cancel();
+    _flingTimer = null;
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
@@ -1884,13 +1939,14 @@ class InputModel {
     if (isMacOS && peerPlatform == kPeerPlatformWindows) {
       minFlingValue *= _trackpadAdjustMacToWin;
     }
-    if (_trackpadLastDelta.dx.abs() > minFlingValue ||
-        _trackpadLastDelta.dy.abs() > minFlingValue) {
+    final launchVel = _trackpadVelocity;
+    if (launchVel.dx.abs() > minFlingValue ||
+        launchVel.dy.abs() > minFlingValue) {
       _fling = true;
-      _scheduleFling(
-          _trackpadLastDelta.dx, _trackpadLastDelta.dy, _flingBaseDelay);
+      _scheduleFling(launchVel.dx, launchVel.dy, 16);
     }
     _trackpadLastDelta = Offset.zero;
+    _trackpadVelocity = Offset.zero;
   }
 
   // iOS Magic Mouse duplicate event detection.
@@ -1926,6 +1982,8 @@ class InputModel {
   }
 
   void onPointDownImage(PointerDownEvent e) {
+    _flushPendingMouseMove();
+    _resetMoveDedupe();
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1971,6 +2029,8 @@ class InputModel {
   }
 
   void onPointUpImage(PointerUpEvent e) {
+    _flushPendingMouseMove();
+    _resetMoveDedupe();
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -2011,8 +2071,14 @@ class InputModel {
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
-            edgeScroll: useEdgeScroll);
+        final evt = _getMouseEvent(e, _kMouseEventMove);
+        if (evt['type'] == _kMouseEventMove) {
+          _enqueuePendingMouseMove(evt, canvasPosition, useEdgeScroll);
+        } else {
+          _flushPendingMouseMove();
+          _resetMoveDedupe();
+          handleMouse(evt, canvasPosition, edgeScroll: useEdgeScroll);
+        }
       }
     }
   }
@@ -2073,6 +2139,7 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
+      _flushPendingMouseMove();
       final scrollDelta = windowsWheelDelta(e.scrollDelta);
       if (_sendWheelNotchParts(scrollDelta)) return;
       final rawDx = scrollDelta.dx;
@@ -2302,7 +2369,13 @@ class InputModel {
     double x = offset.dx;
     double y = max(0.0, offset.dy);
     // Cursor ownership may change between a forwarded down and its up.
-    if (_checkPeerControlProtected(x, y) && !isMatchingMouseUp) {
+    // Never swallow explicit user clicks during the passive peer-control cooldown.
+    final isExplicitButtonAction =
+        evt['type'] == _kMouseEventDown || evt['type'] == _kMouseEventUp;
+    if (isExplicitButtonAction) {
+      parent.target!.cursorModel.gotMouseControl = true;
+      lastMousePos = ui.Offset(x, y);
+    } else if (_checkPeerControlProtected(x, y) && !isMatchingMouseUp) {
       return null;
     }
 
@@ -2351,8 +2424,8 @@ class InputModel {
       evt['x'] = '0';
       evt['y'] = '0';
     } else {
-      evt['x'] = '${pos.x.toInt()}';
-      evt['y'] = '${pos.y.toInt()}';
+      evt['x'] = '${pos.x.round()}';
+      evt['y'] = '${pos.y.round()}';
     }
 
     if (buttons is int) {

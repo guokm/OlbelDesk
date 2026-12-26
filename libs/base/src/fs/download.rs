@@ -21,7 +21,7 @@ const SINGLE_LINK_COUNT: u64 = 1;
 
 #[derive(Default, Debug)]
 pub(super) struct DownloadState {
-    pub(super) confirmation: Option<(i32, u32)>,
+    pub(super) confirmation: Option<(i32, u64)>,
 }
 
 pub fn validate_listing(entries: &[FileEntry], peer_windows: bool) -> ResultType<()> {
@@ -198,7 +198,9 @@ impl TransferJob {
         };
         download.confirmation = self.files.get(request.file_num as usize).and_then(|_| {
             let offset = match request.union {
-                Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => offset,
+                Some(file_transfer_send_confirm_request::Union::OffsetBlk(_)) => {
+                    super::confirmed_offset(request)?
+                }
                 Some(file_transfer_send_confirm_request::Union::Skip(false)) => 0,
                 _ => return None,
             };
@@ -206,7 +208,7 @@ impl TransferJob {
         });
     }
 
-    fn download_confirmation_offset(&self, file_num: i32) -> Option<u32> {
+    fn download_confirmation_offset(&self, file_num: i32) -> Option<u64> {
         let (confirmed, offset) = self.download.as_ref()?.confirmation.as_ref()?;
         (*confirmed == file_num).then_some(*offset)
     }
@@ -253,7 +255,7 @@ impl TransferJob {
         Ok(())
     }
 
-    async fn resume_download(&mut self, file_num: i32, offset: u32) -> ResultType<()> {
+    async fn resume_download(&mut self, file_num: i32, offset: u64) -> ResultType<()> {
         let target = self.download_target(file_num)?;
         if fs::try_exists(&target).await? {
             bail!("download overwrite requires confirmation");
@@ -267,15 +269,14 @@ impl TransferJob {
             .open(format!("{}.download", target.display()))
             .await?;
         validate_resume_file(&file).await?;
-        if file.metadata().await?.len() != u64::from(offset) {
+        if file.metadata().await?.len() != offset {
             bail!("download resume offset does not match staging file size");
         }
-        file.seek(std::io::SeekFrom::Start(u64::from(offset)))
-            .await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
         self.file_num = file_num;
         self.data_stream = Some(DataStream::FileStream(file));
-        self.transferred += u64::from(offset);
-        self.finished_size += u64::from(offset);
+        self.transferred += offset;
+        self.finished_size += offset;
         Ok(())
     }
 

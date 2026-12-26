@@ -11,7 +11,9 @@ import 'package:provider/provider.dart';
 
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
+import '../../models/device_book.dart';
 import '../../models/peer_model.dart';
+import '../../desktop/widgets/local_devices.dart' show askGroupName;
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
@@ -131,7 +133,7 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   bool _showNote(Peer peer) {
-    return peerTabShowNote(widget.tab) && peer.note.isNotEmpty;
+    return peer.note.isNotEmpty;
   }
 
   makeChild(bool isPortrait, Peer peer) {
@@ -186,13 +188,25 @@ class _PeerCardState extends State<_PeerCard>
                   child: Column(
                     children: [
                       Row(children: [
-                        getOnline(isPortrait ? 4 : 8, peer.online),
+                        getOnlineTriState(
+                            isPortrait ? 4 : 8, peer.onlineState),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         )),
+                        if (peerCardUiType.value == PeerUiType.list)
+                          Text(
+                              [
+                                DeviceBook.instance.groupOf(peer.id),
+                                if (peer.lastConnectedAt > 0)
+                                  '上次 ${formatLastConnected(peer.lastConnectedAt)}',
+                              ].where((s) => s.isNotEmpty).join(' · '),
+                              style: greyStyle),
+                        if (DeviceBook.instance.isPinned(peer.id))
+                          const Icon(Icons.push_pin_rounded, size: 13)
+                              .marginOnly(left: 4),
                       ]).marginOnly(top: isPortrait ? 0 : 2),
                       Row(
                         children: [
@@ -336,6 +350,14 @@ class _PeerCardState extends State<_PeerCard>
                                   ),
                                 ],
                               ),
+                              if (peer.lastConnectedAt > 0)
+                                Text(
+                                  '上次 ${formatLastConnected(peer.lastConnectedAt)}',
+                                  style: const TextStyle(
+                                      color: Colors.white54, fontSize: 10),
+                                  textAlign: TextAlign.center,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               if (_showNote(peer))
                                 Row(
                                   children: [
@@ -368,7 +390,7 @@ class _PeerCardState extends State<_PeerCard>
                     children: [
                       Expanded(
                           child: Row(children: [
-                        getOnline(8, peer.online),
+                        getOnlineTriState(8, peer.onlineState),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
@@ -551,11 +573,13 @@ abstract class BasePeerCard extends StatelessWidget {
     return _PeerCard(
       peer: peer,
       tab: tab,
-      connect: (BuildContext context, String id) =>
-          connectInPeerTab(context, peer, tab),
+      connect: connect,
       popupMenuEntryBuilder: _buildPopupMenuEntry,
     );
   }
+
+  void connect(BuildContext context, String id) =>
+      connectInPeerTab(context, peer, tab);
 
   Future<List<mod_menu.PopupMenuEntry<String>>> _buildPopupMenuEntry(
           BuildContext context) async =>
@@ -898,6 +922,159 @@ abstract class BasePeerCard extends StatelessWidget {
   }
 
   @protected
+  MenuEntryBase<String> _editLocalNoteAction(String id, String currentNote) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text('编辑备注', style: style),
+      proc: () async {
+        gFFI.dialogManager.show((setState, close, context) {
+          final valueHolder = SimpleWrapper<String>(currentNote);
+          var saving = false;
+          Future<void> save() async {
+            if (saving) return;
+            saving = true;
+            await bind.mainSetPeerOption(
+                id: id, key: 'note', value: valueHolder.value.trim());
+            showToast('备注已保存');
+            _update();
+            close();
+          }
+
+          return CustomAlertDialog(
+            title: const Text('编辑设备备注'),
+            content: _LocalNoteEditField(
+              initialNote: currentNote,
+              onChanged: (v) => valueHolder.value = v,
+              onSubmitted: (_) => save(),
+            ),
+            actions: [
+              dialogButton('取消', onPressed: close, isOutline: true),
+              dialogButton('保存', onPressed: save),
+            ],
+            onSubmit: save,
+            onCancel: close,
+          );
+        });
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
+  MenuEntryBase<String> _pinAction(String id) {
+    final pinned = DeviceBook.instance.isPinned(id);
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) =>
+          Text(pinned ? '取消置顶' : '置顶', style: style),
+      proc: () => DeviceBook.instance.setPinned(id, !pinned),
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
+  MenuEntryBase<String> _moveToGroupAction(String id) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text('移到分组…', style: style),
+      proc: () async {
+        final context = globalKey.currentContext;
+        if (context == null) return;
+        final group = await askGroupName(context,
+            title: '移到分组', initial: DeviceBook.instance.groupOf(id));
+        if (group != null) await DeviceBook.instance.assign([id], group);
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
+  MenuEntryBase<String> _peerPrefsAction(String id) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text('显示与画质偏好', style: style),
+      proc: () async {
+        final curView = await bind.mainGetPeerOption(id: id, key: 'view_style');
+        final curQuality =
+            await bind.mainGetPeerOption(id: id, key: 'image_quality');
+        var viewStyle = ['adaptive', 'original', 'custom'].contains(curView)
+            ? curView
+            : 'adaptive';
+        var quality = ['low', 'balanced', 'office', 'best', 'original', 'custom']
+                .contains(curQuality)
+            ? curQuality
+            : 'balanced';
+        gFFI.dialogManager.show((setState, close, context) {
+          save() async {
+            await bind.mainSetPeerOption(
+                id: id, key: 'view_style', value: viewStyle);
+            await bind.mainSetPeerOption(
+                id: id, key: 'image_quality', value: quality);
+            showToast('偏好已保存');
+            close();
+          }
+
+          return CustomAlertDialog(
+            title: const Text('设备显示与画质偏好'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('画面缩放方式',
+                      style:
+                          TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    value: viewStyle,
+                    items: const [
+                      DropdownMenuItem(
+                          value: 'adaptive', child: Text('适应窗口（推荐）')),
+                      DropdownMenuItem(value: 'original', child: Text('原始比例')),
+                      DropdownMenuItem(value: 'custom', child: Text('自定义缩放')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => viewStyle = v);
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('画质模式',
+                      style:
+                          TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    value: quality,
+                    items: const [
+                      DropdownMenuItem(value: 'balanced', child: Text('均衡模式（自动调节，推荐）')),
+                      DropdownMenuItem(value: 'office', child: Text('办公模式（文字清晰）')),
+                      DropdownMenuItem(value: 'low', child: Text('流畅模式（低延迟）')),
+                      DropdownMenuItem(value: 'best', child: Text('高清模式')),
+                      DropdownMenuItem(
+                          value: 'original', child: Text('原画优先（需要较快的网络）')),
+                      DropdownMenuItem(value: 'custom', child: Text('自定义')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => quality = v);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              dialogButton('取消', onPressed: close, isOutline: true),
+              dialogButton('保存', onPressed: save),
+            ],
+            onSubmit: save,
+            onCancel: close,
+          );
+        });
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
   MenuEntryBase<String> _removeAction(String id) {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Row(
@@ -1072,12 +1249,23 @@ abstract class BasePeerCard extends StatelessWidget {
 }
 
 class RecentPeerCard extends BasePeerCard {
-  RecentPeerCard({required Peer peer, EdgeInsets? menuPadding, Key? key})
-      : super(
+  final bool defaultFileTransfer;
+  RecentPeerCard({
+    required Peer peer,
+    EdgeInsets? menuPadding,
+    this.defaultFileTransfer = false,
+    Key? key,
+  }) : super(
             peer: peer,
             tab: PeerTabIndex.recent,
             menuPadding: menuPadding,
             key: key);
+
+  @override
+  void connect(BuildContext context, String id) {
+    connectInPeerTab(context, peer, PeerTabIndex.recent,
+        isFileTransfer: defaultFileTransfer);
+  }
 
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
@@ -1091,6 +1279,10 @@ class RecentPeerCard extends BasePeerCard {
     }
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
+      menuItems.add(_editLocalNoteAction(peer.id, peer.note));
+      menuItems.add(_peerPrefsAction(peer.id));
+      menuItems.add(_pinAction(peer.id));
+      menuItems.add(_moveToGroupAction(peer.id));
     }
     if (await bind.mainPeerHasPassword(id: peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
@@ -1134,6 +1326,10 @@ class FavoritePeerCard extends BasePeerCard {
     }
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
+      menuItems.add(_editLocalNoteAction(peer.id, peer.note));
+      menuItems.add(_peerPrefsAction(peer.id));
+      menuItems.add(_pinAction(peer.id));
+      menuItems.add(_moveToGroupAction(peer.id));
     }
     if (await bind.mainPeerHasPassword(id: peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
@@ -1485,13 +1681,33 @@ void _rdpDialog(String id) async {
 }
 
 Widget getOnline(double rightPadding, bool online) {
+  return getOnlineTriState(
+      rightPadding, online ? PeerOnlineState.online : PeerOnlineState.offline);
+}
+
+Widget getOnlineTriState(double rightPadding, PeerOnlineState state) {
+  final Color color;
+  final String label;
+  switch (state) {
+    case PeerOnlineState.online:
+      color = const Color(0xFF16A34A);
+      label = '在线';
+      break;
+    case PeerOnlineState.offline:
+      color = const Color(0xFF94A3B8);
+      label = '离线';
+      break;
+    case PeerOnlineState.unknown:
+      color = const Color(0xFFCBD5E1);
+      label = '状态未知';
+      break;
+  }
   return Tooltip(
-      message: translate(online ? 'Online' : 'Offline'),
-      waitDuration: const Duration(seconds: 1),
+      message: label,
+      waitDuration: const Duration(milliseconds: 500),
       child: Padding(
           padding: EdgeInsets.fromLTRB(0, 4, rightPadding, 4),
-          child: CircleAvatar(
-              radius: 3, backgroundColor: online ? Colors.green : kColorWarn)));
+          child: CircleAvatar(radius: 3.5, backgroundColor: color)));
 }
 
 Widget build_more(BuildContext context,
@@ -1614,4 +1830,51 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isViewCamera: isViewCamera,
       isTcpTunneling: isTcpTunneling,
       isRDP: isRDP);
+}
+
+class _LocalNoteEditField extends StatefulWidget {
+  final String initialNote;
+  final ValueChanged<String> onChanged;
+  final ValueChanged<String> onSubmitted;
+
+  const _LocalNoteEditField({
+    required this.initialNote,
+    required this.onChanged,
+    required this.onSubmitted,
+  });
+
+  @override
+  State<_LocalNoteEditField> createState() => _LocalNoteEditFieldState();
+}
+
+class _LocalNoteEditFieldState extends State<_LocalNoteEditField> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialNote);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 360),
+      child: TextField(
+        controller: _ctrl,
+        maxLines: 3,
+        maxLength: 120,
+        autofocus: true,
+        onChanged: widget.onChanged,
+        onSubmitted: widget.onSubmitted,
+        decoration: const InputDecoration(hintText: '例如：办公室 Mac、财务电脑'),
+      ),
+    );
+  }
 }

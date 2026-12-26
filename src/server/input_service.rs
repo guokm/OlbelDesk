@@ -903,6 +903,43 @@ fn get_modifier_state(key: Key, en: &mut Enigo) -> bool {
 }
 
 #[allow(unreachable_code)]
+/// The mouse buttons one connection holds down, to let go of them when it ends. Otherwise a link
+/// that breaks during a drag leaves the button pressed for whoever uses the computer next.
+#[derive(Default)]
+pub struct HeldButtons(i32);
+
+impl HeldButtons {
+    const ALL: [i32; 5] = [
+        MOUSE_BUTTON_LEFT,
+        MOUSE_BUTTON_RIGHT,
+        MOUSE_BUTTON_WHEEL,
+        MOUSE_BUTTON_BACK,
+        MOUSE_BUTTON_FORWARD,
+    ];
+
+    pub fn note(&mut self, evt: &MouseEvent) {
+        let button = evt.mask >> 3;
+        match evt.mask & MOUSE_TYPE_MASK {
+            MOUSE_TYPE_DOWN => self.0 |= button,
+            MOUSE_TYPE_UP => self.0 &= !button,
+            _ => {}
+        }
+    }
+
+    /// The events that release what is still held.
+    pub fn take(&mut self) -> Vec<MouseEvent> {
+        let held = std::mem::take(&mut self.0);
+        Self::ALL
+            .into_iter()
+            .filter(|b| held & b != 0)
+            .map(|b| MouseEvent {
+                mask: (b << 3) | MOUSE_TYPE_UP,
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
 pub fn handle_mouse(
     evt: &MouseEvent,
     conn: i32,
@@ -1453,21 +1490,18 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                 // TODO: support track pad on win.
 
                 // fix shift + scroll(down/up)
-                if !is_track_pad
-                    && evt
+                let shift_held = evt
+                    .modifiers
+                    .contains(&EnumOrUnknown::new(ControlKey::Shift))
+                    || evt
                         .modifiers
-                        .contains(&EnumOrUnknown::new(ControlKey::Shift))
-                {
+                        .contains(&EnumOrUnknown::new(ControlKey::RShift));
+                if !is_track_pad && shift_held {
                     x = y;
                     y = 0;
                 }
 
-                if x != 0 {
-                    en.mouse_scroll_x(x, is_track_pad);
-                }
-                if y != 0 {
-                    en.mouse_scroll_y(y, is_track_pad);
-                }
+                en.mouse_scroll_xy(x, y, is_track_pad);
             }
 
             #[cfg(windows)]
@@ -1642,7 +1676,11 @@ fn reset_input() {
 
 #[cfg(target_os = "macos")]
 pub fn reset_input_ondisconn() {
-    QUEUE.exec_async(reset_input);
+    QUEUE.exec_async(|| {
+        reset_input();
+        ENIGO.lock().unwrap_or_else(|e| e.into_inner()).reset_mouse_state();
+        ENIGO.lock().unwrap_or_else(|e| e.into_inner()).reset_flag();
+    });
 }
 
 fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
@@ -2864,5 +2902,28 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+#[cfg(test)]
+mod held_button_tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_drag_lets_go_of_what_it_held_once() {
+        let event = |button: i32, kind: i32| MouseEvent {
+            mask: (button << 3) | kind,
+            ..Default::default()
+        };
+        let mut held = HeldButtons::default();
+        assert!(held.take().is_empty());
+        held.note(&event(MOUSE_BUTTON_LEFT, MOUSE_TYPE_DOWN));
+        held.note(&event(MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN));
+        held.note(&event(0, MOUSE_TYPE_MOVE));
+        held.note(&event(MOUSE_BUTTON_RIGHT, MOUSE_TYPE_UP));
+        held.note(&event(0, MOUSE_TYPE_WHEEL));
+        let ups: Vec<i32> = held.take().iter().map(|e| e.mask).collect();
+        assert_eq!(ups, [(MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP]);
+        assert!(held.take().is_empty());
     }
 }

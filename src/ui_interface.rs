@@ -318,7 +318,11 @@ pub fn forget_password(id: String) {
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
     let c = PeerConfig::load(&id);
-    c.options.get(&name).unwrap_or(&"".to_owned()).to_owned()
+    match name.as_str() {
+        "view_style" => c.view_style,
+        "image_quality" => c.image_quality,
+        _ => c.options.get(&name).unwrap_or(&"".to_owned()).to_owned(),
+    }
 }
 
 #[inline]
@@ -332,6 +336,7 @@ pub fn get_peer_flutter_option(id: String, name: String) -> String {
 #[cfg(feature = "flutter")]
 pub fn set_peer_flutter_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
+    keep_last_connected(&id, &mut c);
     if value.is_empty() {
         c.ui_flutter.remove(&name);
     } else {
@@ -340,13 +345,36 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
     c.store(&id);
 }
 
+/// Older versions knew the last connection only as the time of the file. Write it down before an
+/// edit changes that time.
+fn keep_last_connected(id: &str, c: &mut PeerConfig) {
+    const KEY: &str = "last_connected_at";
+    if c.info.platform.is_empty() || c.options.contains_key(KEY) {
+        return;
+    }
+    let ids = Some(vec![id.to_owned()]);
+    let time = PeerConfig::peers(ids)
+        .first()
+        .and_then(|(_, t, _)| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok());
+    if let Some(t) = time.filter(|t| !t.is_zero()) {
+        c.options.insert(KEY.to_owned(), t.as_secs().to_string());
+    }
+}
+
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
-    if value.is_empty() {
-        c.options.remove(&name);
-    } else {
-        c.options.insert(name, value);
+    keep_last_connected(&id, &mut c);
+    match name.as_str() {
+        "view_style" => c.view_style = value,
+        "image_quality" => c.image_quality = value,
+        _ => {
+            if value.is_empty() {
+                c.options.remove(&name);
+            } else {
+                c.options.insert(name, value);
+            }
+        }
     }
     c.store(&id);
 }
@@ -845,16 +873,43 @@ pub fn discover() {
 
 #[cfg(feature = "flutter")]
 pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
+    peer_to_map_with_time(id, p, None)
+}
+
+#[cfg(feature = "flutter")]
+pub fn peer_to_map_with_time(
+    id: String,
+    p: PeerConfig,
+    modified_time: Option<std::time::SystemTime>,
+) -> HashMap<&'static str, String> {
     use hbb_common::sodiumoxide::base64;
-    HashMap::<&str, String>::from_iter([
+    let last_connected_at = p
+        .options
+        .get("last_connected_at")
+        .filter(|s| !s.is_empty() && s.as_str() != "0")
+        .cloned()
+        .or_else(|| {
+            // A device that was only imported or annotated has never told us what it is.
+            modified_time
+                .filter(|_| !p.info.platform.is_empty())
+                .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs().to_string())
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    HashMap::<&'static str, String>::from_iter([
         ("id", id),
         ("username", p.info.username.clone()),
         ("hostname", p.info.hostname.clone()),
         ("platform", p.info.platform.clone()),
         (
             "alias",
-            p.options.get("alias").unwrap_or(&"".to_owned()).to_owned(),
+            p.options.get("alias").cloned().unwrap_or_default(),
         ),
+        (
+            "note",
+            p.options.get("note").cloned().unwrap_or_default(),
+        ),
+        ("last_connected_at", last_connected_at),
         (
             "hash",
             base64::encode(p.password, base64::Variant::Original),

@@ -257,7 +257,7 @@ pub enum FS {
         id: i32,
         file_num: i32,
         skip: bool,
-        offset_blk: u32,
+        offset_blk: u64,
         conn_id: i32,
     },
     ReadAllFiles {
@@ -542,6 +542,10 @@ pub enum Data {
     SocksWs(Option<Box<(Option<config::Socks5Server>, String)>>),
     #[cfg(target_os = "macos")]
     HasNoActiveConns(Option<bool>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    IncomingConnCount(Option<usize>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    CloseIncoming,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
     ControlPermissionsRemoteModify(Option<bool>),
@@ -1274,6 +1278,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                     ))
                     .await
             );
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::CloseIncoming => crate::server::close_incoming(),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::IncomingConnCount(None) => {
+            let count = crate::Connection::alive_conns().len();
+            allow_err!(stream.send(&Data::IncomingConnCount(Some(count))).await);
         }
         #[cfg(target_os = "macos")]
         Data::HasNoActiveConns(None) => {
@@ -2486,6 +2497,24 @@ pub async fn clear_wayland_screencast_restore_token(key: String) -> ResultType<b
 #[tokio::main(flavor = "current_thread")]
 pub async fn update_controlling_session_count(count: usize) -> ResultType<()> {
     set_data_async(&Data::ControllingSessionCount(count)).await
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn close_incoming_connections() -> ResultType<()> {
+    connect(1_000, "").await?.send(&Data::CloseIncoming).await
+}
+
+/// Connections to this computer, as the server process counts them. An error when none is running.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn incoming_connection_count() -> ResultType<usize> {
+    let mut c = connect(1_000, "").await?;
+    c.send(&Data::IncomingConnCount(None)).await?;
+    match c.next_timeout(1_000).await? {
+        Some(Data::IncomingConnCount(Some(count))) => Ok(count),
+        _ => bail!("no connection count"),
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -3,6 +3,7 @@
 # Needs Rust 1.81, Flutter 3.44.9, VCPKG_ROOT with the packages of vcpkg.json, create-dmg, GNU sed first in
 # PATH, brand.local.env, and the generated bridge. Run it in a throwaway clone: it patches sources in place.
 set -euo pipefail
+./res/brand/apply_patches.sh
 min=12.3
 export MACOSX_DEPLOYMENT_TARGET=$min
 sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=$min/" build.py

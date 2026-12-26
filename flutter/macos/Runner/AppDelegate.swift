@@ -21,15 +21,35 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
     
-    override func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
-        if (launched) {
-            handle_applicationShouldOpenUntitledFile();
+    override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        BackgroundMode.shared.open()
+        if !flag {
+            sender.activate(ignoringOtherApps: true)
+            if let win = sender.windows.first(where: { $0.canBecomeMain }) {
+                win.makeKeyAndOrderFront(nil)
+            }
         }
         return true
     }
-    
+
+    override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let mainWin = sender.mainWindow as? MainFlutterWindow {
+            mainWin.ensureRelativeMouseReleased()
+        }
+        return BackgroundMode.shared.mayQuit() ? .terminateNow : .terminateCancel
+    }
+
     override func applicationDidFinishLaunching(_ aNotification: Notification) {
         launched = true;
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            if let mainWin = NSApp.mainWindow as? MainFlutterWindow {
+                mainWin.ensureRelativeMouseReleased()
+            }
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            NotificationCenter.default.post(name: NSNotification.Name("olbelDeskDidWake"), object: nil)
+        }
         NSApplication.shared.activate(ignoringOtherApps: true);
     }
 }

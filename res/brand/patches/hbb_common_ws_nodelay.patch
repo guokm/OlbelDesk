@@ -1,0 +1,28 @@
+diff --git a/src/websocket.rs b/src/websocket.rs
+index 02f0b12..f3a9d71 100644
+--- a/src/websocket.rs
++++ b/src/websocket.rs
+@@ -151,7 +151,12 @@ impl WsFramedStream {
+         danger_accept_invalid_cert: Option<bool>,
+         original_danger_accept_invalid_certs: Option<bool>,
+     ) -> ResultType<(WsStream, SocketAddr)> {
+-        let ws_config = None;
++        // Match hbbr's 256 KiB buffers and bound tungstenite write buffering for 443 WSS relay.
++        let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
++        cfg.read_buffer_size = 256 << 10;
++        cfg.write_buffer_size = 256 << 10;
++        cfg.max_write_buffer_size = 4 << 20;
++        let ws_config = Some(cfg);
+         let request = url
+             .into_client_request()
+             .map_err(|e| Error::new(ErrorKind::Other, e))?;
+@@ -200,7 +205,8 @@ impl WsFramedStream {
+             .await??
+             .map(Either::Right)
+         } else {
+-            let disable_nagle = false;
++            // Enable TCP_NODELAY so small interactive input/TestDelay frames don't stall on Nagle + Delayed ACK.
++            let disable_nagle = true;
+             timeout(
+                 Duration::from_millis(ms_timeout),
+                 connect_async_tls_with_config(request, ws_config, disable_nagle, connector),

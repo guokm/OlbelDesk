@@ -21,6 +21,8 @@ mod rendezvous_mediator;
 pub use self::rendezvous_mediator::*;
 /// cbindgen:ignore
 pub mod brand;
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+mod brand_update;
 pub mod common;
 #[cfg(not(any(target_os = "ios")))]
 pub mod ipc;

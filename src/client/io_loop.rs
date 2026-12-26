@@ -1,5 +1,5 @@
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::clipboard::{clipboard_listener, update_clipboard, ClipboardSide};
+use crate::clipboard::{clipboard_listener, queue_clipboard, ClipboardSide};
 #[cfg(not(any(target_os = "ios")))]
 use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERVER};
 use crate::{
@@ -85,6 +85,8 @@ pub struct Remote<T: InvokeUiSession> {
     // Files left out because they could not be opened, by job: how many, and the name and
     // error of the first few. Reported when the job is done.
     skipped_files: HashMap<i32, (usize, Vec<(String, String)>)>,
+    /// Uploads that stay open but send nothing until they are resumed.
+    paused_uploads: HashSet<i32>,
     timer: crate::RustDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
@@ -94,6 +96,10 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     initial_clipboard_pending: bool,
     first_frame: bool,
+    connect_started_at: Option<Instant>,
+    connect_ms: Option<u64>,
+    first_frame_ms: Option<u64>,
+    transport_label: Option<String>,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
     data_count: Arc<AtomicUsize>,
@@ -115,6 +121,8 @@ struct ParsedPeerInfo {
     is_installed: bool,
     idd_impl: String,
     support_view_camera: bool,
+    /// Takes file offsets above 4 GiB.
+    offset64: bool,
     support_terminal: bool,
 }
 
@@ -141,12 +149,17 @@ impl<T: InvokeUiSession> Remote<T> {
             write_jobs: Vec::new(),
             remove_jobs: Default::default(),
             skipped_files: Default::default(),
+            paused_uploads: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             initial_clipboard_pending: false,
             first_frame: false,
+            connect_started_at: None,
+            connect_ms: None,
+            first_frame_ms: None,
+            transport_label: None,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
             data_count: Arc::new(AtomicUsize::new(0)),
@@ -202,6 +215,11 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        self.connect_started_at = Some(Instant::now());
+        self.connect_ms = None;
+        self.first_frame_ms = None;
+        self.transport_label = None;
+
         match Client::start(
             &self.handler.get_id(),
             key,
@@ -242,6 +260,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
+                self.connect_ms = self
+                    .connect_started_at
+                    .map(|t| t.elapsed().as_millis() as u64);
+                {
+                    // What the round spent beyond the steps it timed itself went to the relay,
+                    // including the key exchange with the peer.
+                    let stages = &mut self.handler.lc.write().unwrap().stages;
+                    if let (Some(total), Some(peer)) = (self.connect_ms, stages.peer) {
+                        let known = stages.dns.unwrap_or(0) + stages.signal.unwrap_or(0) + peer;
+                        stages.relay = Some((total as u32).saturating_sub(known));
+                    }
+                }
+                self.transport_label = Some(format!(
+                    "{} ({})",
+                    stream_type,
+                    if direct { "直连" } else { "中转" }
+                ));
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 if !is_secured
@@ -293,6 +328,7 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 let mut last_recv_time = Instant::now();
+                let mut link_watch = LinkWatch::new();
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
@@ -331,8 +367,39 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                let (mut current, mut deferred) = (d, None);
+                                let is_pure_move = |data: &Data| -> Option<Vec<i32>> {
+                                    if let Data::Message(msg) = data {
+                                        if let Some(message::Union::MouseEvent(me)) = &msg.union {
+                                            if (me.mask & crate::input::MOUSE_TYPE_MASK)
+                                                == crate::input::MOUSE_TYPE_MOVE
+                                                && (me.mask >> 3) == 0
+                                            {
+                                                return Some(
+                                                    me.modifiers.iter().map(|m| m.value()).collect(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None
+                                };
+                                if let Some(mods) = is_pure_move(&current) {
+                                    while let Ok(next) = self.receiver.try_recv() {
+                                        if is_pure_move(&next).as_ref() == Some(&mods) {
+                                            current = next;
+                                        } else {
+                                            deferred = Some(next);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !self.handle_msg_from_ui(current, &mut peer).await {
                                     break;
+                                }
+                                if let Some(next) = deferred {
+                                    if !self.handle_msg_from_ui(next, &mut peer).await {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -347,7 +414,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             if !self.read_jobs.is_empty() {
                                 self.skip_unreadable_upload_files().await;
-                                if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
+                                if let Err(err) = self.read_uploads(&mut peer).await {
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
                                 }
@@ -357,6 +424,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            if last_recv_time.elapsed() >= SEC30 || link_watch.is_lost(last_recv_time) {
+                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                break;
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -423,11 +494,69 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let max_queue_depth = self
+                                .video_threads
+                                .values()
+                                .filter_map(|v| v.video_queue.read().ok().map(|q| q.len()))
+                                .max();
+                            let dropped_frames: u64 = self
+                                .video_threads
+                                .values()
+                                .map(|v| {
+                                    v.dropped_frames
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                })
+                                .sum();
+                            let decode_ms = self
+                                .video_threads
+                                .values()
+                                .filter_map(|v| {
+                                    let raw = v
+                                        .decode_ms_x10
+                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                    if raw > 0 { Some(raw as f32 / 10.0) } else { None }
+                                })
+                                .reduce(f32::max);
+                            let decode_fps = self
+                                .video_threads
+                                .values()
+                                .filter_map(|v| *v.decode_fps.read().unwrap_or_else(|e| e.into_inner()))
+                                .min();
+                            let keyframe_requests: u64 = self
+                                .video_threads
+                                .values()
+                                .map(|v| {
+                                    v.keyframe_requests
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                })
+                                .sum();
+                            let reconnect_count = Some(
+                                self.handler
+                                    .reconnect_count
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                            );
+                            let quality_mode = self
+                                .handler
+                                .lc
+                                .read()
+                                .ok()
+                                .map(|lc| lc.image_quality.clone());
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
                                 chroma,
                                 codec_format,
+                                queue_depth: max_queue_depth,
+                                dropped_frames: Some(dropped_frames),
+                                connect_ms: self.connect_ms,
+                                stages: Some(self.stages_json()),
+                                first_frame_ms: self.first_frame_ms,
+                                decode_ms,
+                                decode_fps,
+                                keyframe_requests: Some(keyframe_requests),
+                                reconnect_count,
+                                transport: self.transport_label.clone(),
+                                quality_mode,
                                 ..Default::default()
                             });
                         }
@@ -692,7 +821,26 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn clipboard_send_allowed(&self) -> bool {
+        if !self.handler.is_text_clipboard_required() {
+            return false;
+        }
+        #[cfg(feature = "flutter")]
+        {
+            let Ok(source) = self.handler.lc.read().map(|lc| lc.session_id) else {
+                return false;
+            };
+            return crate::flutter::clipboard_session_allowed(source, false);
+        }
+        #[cfg(not(feature = "flutter"))]
+        true
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn start_initial_clipboard_sync(&mut self) {
+        if !self.clipboard_send_allowed() {
+            return;
+        }
         let peer_info = {
             let lc = self.handler.lc.read().unwrap();
             lc.peer_info
@@ -816,7 +964,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return true;
                 }
                 self.initial_clipboard_pending = false;
-                if !self.handler.is_text_clipboard_required() {
+                if !self.clipboard_send_allowed() {
                     return true;
                 }
                 if generation != clipboard_listener::current_generation() {
@@ -835,6 +983,18 @@ impl<T: InvokeUiSession> Remote<T> {
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
+                // The same goes for the mouse and the keyboard: what was pressed while the picture
+                // stood still must not happen on the peer once it is back.
+                if !self.is_connected
+                    && matches!(
+                        msg.union.as_ref(),
+                        Some(message::Union::MouseEvent(_))
+                            | Some(message::Union::KeyEvent(_))
+                            | Some(message::Union::PointerDeviceEvent(_))
+                    )
+                {
+                    return true;
+                }
                 #[cfg(feature = "flutter")]
                 if !self.is_connected
                     && matches!(
@@ -842,6 +1002,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(message::Union::Clipboard(_))
                             | Some(message::Union::MultiClipboards(_))
                     )
+                {
+                    return true;
+                }
+                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                if matches!(&msg.union, Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_)))
+                    && !self.clipboard_send_allowed()
                 {
                     return true;
                 }
@@ -1082,8 +1248,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             }
-            Data::ResumeJob((id, is_remote)) => {
+            Data::PauseJob((id, is_remote)) => {
                 if is_remote {
+                    self.pause_download(id, peer).await;
+                } else if fs::get_job(id, &mut self.read_jobs).is_some() {
+                    self.paused_uploads.insert(id);
+                }
+            }
+            Data::ResumeJob((id, is_remote)) => {
+                if self.paused_uploads.remove(&id) {
+                    // The peer still has the file open and waits for the next block.
+                    self.timer = crate::rustdesk_interval(time::interval(MILLI1));
+                } else if is_remote {
                     if let Some(job) = get_job(id, &mut self.write_jobs) {
                         job.is_last_job = false;
                         job.is_resume = true;
@@ -1443,15 +1619,17 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         };
         last_update_jobs_status.1.insert(job.id(), transferred);
-        let speed = (transferred - last_transferred) as f64 / (elapsed as f64 / 1000.);
-        let file_num = job.file_num() - 1;
+        let speed = transferred.saturating_sub(last_transferred) as f64 / (elapsed as f64 / 1000.);
+        let file_num = job.file_num().saturating_sub(1);
         handler.job_progress(job.id(), file_num, speed, job.finished_size() as f64);
     }
 
     fn update_jobs_status(&mut self) {
         let elapsed = self.last_update_jobs_status.0.elapsed().as_millis() as i32;
         if elapsed >= 1000 {
+            let mut active_ids = std::collections::HashSet::new();
             for job in self.read_jobs.iter() {
+                active_ids.insert(job.id());
                 Self::update_job_status(
                     job,
                     elapsed,
@@ -1460,18 +1638,61 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
             }
             for job in self.write_jobs.iter() {
+                active_ids.insert(job.id());
                 Self::update_job_status(
                     job,
                     elapsed,
                     &mut self.last_update_jobs_status,
-                    &mut self.handler,
+                    &self.handler,
                 );
             }
+            self.last_update_jobs_status
+                .1
+                .retain(|id, _| active_ids.contains(id));
             self.last_update_jobs_status.0 = Instant::now();
         }
     }
 
+    fn stages_json(&self) -> String {
+        let s = self.handler.lc.read().unwrap().stages;
+        serde_json::json!({
+            "dns": s.dns, "signal": s.signal, "peer": s.peer, "relay": s.relay, "login": s.login,
+        })
+        .to_string()
+    }
+
+    /// Reads the next block of every upload that is not paused.
+    async fn read_uploads(&mut self, peer: &mut Stream) -> ResultType<()> {
+        if self.paused_uploads.is_empty() {
+            return fs::handle_read_jobs(&mut self.read_jobs, peer).await.map(|_| ());
+        }
+        let (paused, mut active) = split_paused(&mut self.read_jobs, &self.paused_uploads);
+        let result = fs::handle_read_jobs(&mut active, peer).await;
+        self.read_jobs = active;
+        self.read_jobs.extend(paused);
+        result.map(|_| ())
+    }
+
+    /// The peer has no notion of pausing, so its side is cancelled. The part received so far stays
+    /// on disk, and resuming continues after it with peers that support that.
+    async fn pause_download(&mut self, id: i32, peer: &mut Stream) {
+        let Some(job) = fs::remove_job(id, &mut self.write_jobs) else {
+            return;
+        };
+        let mut msg_out = Message::new();
+        let mut file_action = FileAction::new();
+        file_action.set_cancel(FileTransferCancel {
+            id,
+            ..Default::default()
+        });
+        msg_out.set_file_action(file_action);
+        allow_err!(peer.send(&msg_out).await);
+        self.write_jobs
+            .push(waiting_download(&job, self.handler.lc.read().unwrap().version));
+    }
+
     async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
+        self.paused_uploads.remove(&id);
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
         file_action.set_cancel(FileTransferCancel {
@@ -1642,14 +1863,11 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
+        let mut limited_fps = min_decode_fps * 9 / 10; // allow healthy relay links to reach 30 FPS
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
         }
+        let _ = direct;
         let last_auto_fps = self.last_auto_fps;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
@@ -1702,20 +1920,54 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.last_auto_fps = Some(auto_fps);
             }
         }
-        // send refresh
+        // send refresh (reference-frame-safe GOP drain + rolling cooldown recovery)
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
-            if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
-            {
-                // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
+            let qlen = thread
+                .video_queue
+                .read()
+                .map(|q| q.len())
+                .unwrap_or(0);
+            let tolerable = std::cmp::min(min_decode_fps, 6).max(3);
+            if qlen <= 1 {
+                ctl.healthy_ticks = ctl.healthy_ticks.saturating_add(1);
+                if ctl.healthy_ticks >= 15 {
+                    ctl.refresh_times = 0;
+                    ctl.healthy_ticks = 0;
+                }
+                continue;
+            }
+            ctl.healthy_ticks = 0;
+            let cooldown_ok = ctl
+                .last_refresh_instant
+                .map(|t| t.elapsed().as_secs() >= 3)
+                .unwrap_or(true);
+            if qlen > tolerable && cooldown_ok {
+                thread
+                    .awaiting_keyframe
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut drained = 0u64;
+                if let Ok(q) = thread.video_queue.read() {
+                    while q.pop().is_some() {
+                        drained += 1;
+                    }
+                }
+                if drained > 0 {
+                    thread
+                        .dropped_frames
+                        .fetch_add(drained, std::sync::atomic::Ordering::Relaxed);
+                }
+                thread
+                    .keyframe_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.handler.refresh_video(*display as _);
-                log::info!("Refresh display {} to reduce delay", display);
-                ctl.refresh_times += 1;
+                log::info!(
+                    "Refresh display {} to reduce delay (qlen={}, drained={})",
+                    display,
+                    qlen,
+                    drained
+                );
+                ctl.refresh_times = ctl.refresh_times.saturating_add(1);
                 ctl.last_refresh_instant = Some(Instant::now());
             }
         }
@@ -1764,7 +2016,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
-                        log::info!("Received first video frame");
+                        self.first_frame_ms = self
+                            .connect_started_at
+                            .map(|t| t.elapsed().as_millis() as u64);
+                        log::info!(
+                            "Received first video frame (first_frame_ms={:?})",
+                            self.first_frame_ms
+                        );
                         self.handler.close_success();
                         self.handler.adapt_size();
                         self.send_toggle_virtual_display_msg(peer).await;
@@ -1780,17 +2038,81 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     };
                     if Self::contains_key_frame(&vf) {
+                        // A new keyframe supersedes any stale pre-keyframe delta frames safely.
+                        let mut drained = 0u64;
+                        if let Ok(q) = thread.video_queue.read() {
+                            if q.len() > 2
+                                || thread
+                                    .awaiting_keyframe
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                while q.pop().is_some() {
+                                    drained += 1;
+                                }
+                            }
+                        }
+                        if drained > 0 {
+                            thread
+                                .dropped_frames
+                                .fetch_add(drained, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        thread
+                            .awaiting_keyframe
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
+                    } else if thread
+                        .awaiting_keyframe
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        thread
+                            .dropped_frames
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
+                        let need_gop_reset = {
+                            let video_queue =
+                                thread.video_queue.read().unwrap_or_else(|e| e.into_inner());
+                            if video_queue.len() >= 12 {
+                                let mut drained = 1u64; // including incoming delta frame
+                                while video_queue.pop().is_some() {
+                                    drained += 1;
+                                }
+                                thread
+                                    .dropped_frames
+                                    .fetch_add(drained, std::sync::atomic::Ordering::Relaxed);
+                                true
+                            } else if video_queue.push(vf).is_err() {
+                                let mut drained = 1u64;
+                                while video_queue.pop().is_some() {
+                                    drained += 1;
+                                }
+                                thread
+                                    .dropped_frames
+                                    .fetch_add(drained, std::sync::atomic::Ordering::Relaxed);
+                                true
+                            } else {
+                                thread.video_sender.send(MediaData::VideoQueue).ok();
+                                false
+                            }
+                        };
+                        if need_gop_reset {
+                            thread
+                                .awaiting_keyframe
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            let cooldown_ok = thread
+                                .fps_control
+                                .last_refresh_instant
+                                .map(|t| t.elapsed().as_secs() >= 3)
+                                .unwrap_or(true);
+                            if cooldown_ok {
+                                thread.fps_control.last_refresh_instant = Some(Instant::now());
+                                thread
+                                    .keyframe_requests
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                self.handler.refresh_video(display as _);
+                            }
                         }
                     }
                 }
@@ -1886,6 +2208,14 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.load_last_jobs();
                         }
 
+                        if !self.is_connected {
+                            let elapsed = self.connect_started_at.map(|t| t.elapsed().as_millis());
+                            let login = elapsed
+                                .zip(self.connect_ms)
+                                .map(|(all, connect)| (all as u32).saturating_sub(connect as u32));
+                            self.handler.lc.write().unwrap().stages.login = login;
+                            log::info!("Connected, steps in ms: {}", self.stages_json());
+                        }
                         self.is_connected = true;
                     }
                     _ => {}
@@ -1922,12 +2252,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.set_cursor_position(cp);
                 }
                 Some(message::Union::Clipboard(cb)) => {
-                    let clipboard_allowed = {
+                    let (source, clipboard_allowed) = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v
-                            && !lc.view_only.v
+                        let mode = lc.options.get("clipboard-sync-mode").map(String::as_str);
+                        (lc.session_id, !lc.disable_clipboard.v && !lc.view_only.v
                             && lc.conn_type == ConnType::DEFAULT_CONN
+                            && !matches!(mode, Some("off" | "local_to_remote")))
                     };
+                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                    let clipboard_allowed = clipboard_allowed && crate::flutter::clipboard_session_allowed(source, true);
                     if clipboard_allowed {
                         #[cfg(all(
                             feature = "flutter",
@@ -1944,7 +2277,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
-                            update_clipboard(vec![cb], ClipboardSide::Client);
+                            queue_clipboard(vec![cb], ClipboardSide::Client, Some(source));
                         }
                         #[cfg(target_os = "ios")]
                         {
@@ -1962,12 +2295,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::MultiClipboards(_mcb)) => {
-                    let clipboard_allowed = {
+                    let (source, clipboard_allowed) = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v
-                            && !lc.view_only.v
+                        let mode = lc.options.get("clipboard-sync-mode").map(String::as_str);
+                        (lc.session_id, !lc.disable_clipboard.v && !lc.view_only.v
                             && lc.conn_type == ConnType::DEFAULT_CONN
+                            && !matches!(mode, Some("off" | "local_to_remote")))
                     };
+                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                    let clipboard_allowed = clipboard_allowed && crate::flutter::clipboard_session_allowed(source, true);
                     if clipboard_allowed {
                         #[cfg(all(
                             feature = "flutter",
@@ -1984,7 +2320,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
-                            update_clipboard(_mcb.clipboards, ClipboardSide::Client);
+                            queue_clipboard(_mcb.clipboards, ClipboardSide::Client, Some(source));
                         }
                         #[cfg(target_os = "ios")]
                         {
@@ -2076,6 +2412,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
+                            let offset64 = self.peer_info.offset64;
                             if digest.is_upload {
                                 if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
@@ -2088,22 +2425,20 @@ impl<T: InvokeUiSession> Remote<T> {
                                             if digest.is_identical && job.is_resume {
                                                 if digest.transferred_size > 0 {
                                                     overwrite_strategy = Some(true);
-                                                    offset = digest.transferred_size as _;
+                                                    offset = resume_offset(&digest, offset64);
                                                 }
                                             }
                                             if let Some(overwrite) = overwrite_strategy {
-                                                let req = FileTransferSendConfirmRequest {
-                                                    id: digest.id,
-                                                    file_num: digest.file_num,
-                                                    union: Some(if overwrite {
-                                                        file_transfer_send_confirm_request::Union::OffsetBlk(offset)
+                                                let req = if overwrite {
+                                                        fs::confirm_at(digest.id, digest.file_num, offset)
                                                     } else {
-                                                        file_transfer_send_confirm_request::Union::Skip(
-                                                            true,
-                                                        )
-                                                    }),
-                                                    ..Default::default()
-                                                };
+                                                        FileTransferSendConfirmRequest {
+                                                            id: digest.id,
+                                                            file_num: digest.file_num,
+                                                            union: Some(file_transfer_send_confirm_request::Union::Skip(true)),
+                                                            ..Default::default()
+                                                        }
+                                                    };
                                                 job.confirm(&req).await;
                                                 let msg = new_send_confirm(req);
                                                 allow_err!(peer.send(&msg).await);
@@ -2172,21 +2507,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             && digest.transferred_size > 0
                                                         {
                                                             overwrite_strategy = Some(true);
-                                                            offset = digest.transferred_size as _;
+                                                            offset = resume_offset(&digest, offset64);
                                                         }
                                                         if let Some(overwrite) = overwrite_strategy
                                                         {
                                                             let req =
-                                                                FileTransferSendConfirmRequest {
-                                                                    id: digest.id,
-                                                                    file_num: digest.file_num,
-                                                                    union: Some(if overwrite {
-                                                                        file_transfer_send_confirm_request::Union::OffsetBlk(offset)
-                                                                    } else {
-                                                                        file_transfer_send_confirm_request::Union::Skip(true)
-                                                                    }),
-                                                                    ..Default::default()
-                                                                };
+                                                                if overwrite {
+                                                        fs::confirm_at(digest.id, digest.file_num, offset)
+                                                    } else {
+                                                        FileTransferSendConfirmRequest {
+                                                            id: digest.id,
+                                                            file_num: digest.file_num,
+                                                            union: Some(file_transfer_send_confirm_request::Union::Skip(true)),
+                                                            ..Default::default()
+                                                        }
+                                                    };
                                                             job.confirm(&req).await;
                                                             let msg = new_send_confirm(req);
                                                             allow_err!(peer.send(&msg).await);
@@ -2230,7 +2565,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(file_response::Union::Block(block)) => {
                             let id = block.id;
                             let mut write_error = None;
-                            if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
+                            // Blocks on their way when the job was paused are sent again later.
+                            if let Some(job) = fs::get_job(block.id, &mut self.write_jobs)
+                                .filter(|job| !job.is_last_job)
+                            {
                                 let result = job.write(block).await;
                                 if job.r#type == fs::JobType::Generic {
                                     write_error = result.err().map(|err| err.to_string());
@@ -2241,6 +2579,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.cancel_transfer_job(id, peer).await;
                                 self.handle_job_status(id, -1, Some(err));
                             }
+                        }
+                        Some(file_response::Union::Done(d))
+                            if fs::get_job(d.id, &mut self.write_jobs)
+                                .is_some_and(|job| job.is_last_job) =>
+                        {
+                            log::info!("Job {} is paused, its end comes again on resume", d.id);
                         }
                         Some(file_response::Union::Done(d)) => {
                             let mut err: Option<String> = None;
@@ -2708,6 +3052,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 .flatten()
                 .unwrap_or_default()
                 .to_string();
+            self.peer_info.offset64 = platform_additions
+                .get("offset64")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             self.peer_info.support_view_camera = platform_additions
                 .get("support_view_camera")
                 .map(|v| v.as_bool())
@@ -3002,6 +3350,10 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
+        let dropped_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let decode_ms_x10 = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let keyframe_requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let awaiting_keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -3009,6 +3361,10 @@ impl<T: InvokeUiSession> Remote<T> {
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            dropped_frames: dropped_frames.clone(),
+            decode_ms_x10: decode_ms_x10.clone(),
+            keyframe_requests,
+            awaiting_keyframe: awaiting_keyframe.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -3019,6 +3375,9 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            dropped_frames,
+            decode_ms_x10,
+            awaiting_keyframe,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -3280,12 +3639,128 @@ impl RemoveJob {
     }
 }
 
+/// Moves the paused jobs out of `jobs`, returning them and the others.
+fn split_paused(
+    jobs: &mut Vec<fs::TransferJob>,
+    paused: &HashSet<i32>,
+) -> (Vec<fs::TransferJob>, Vec<fs::TransferJob>) {
+    std::mem::take(jobs)
+        .into_iter()
+        .partition(|job| paused.contains(&job.id()))
+}
+
+/// A download that starts over with the file `job` was at, once it is resumed.
+fn waiting_download(job: &fs::TransferJob, peer_version: i64) -> fs::TransferJob {
+    let to = match &job.data_source {
+        fs::DataSource::FilePath(path) => path.clone(),
+        fs::DataSource::MemoryCursor(_) => PathBuf::new(),
+    };
+    let mut waiting = fs::TransferJob::new_write(
+        job.id(),
+        job.r#type,
+        job.remote.clone(),
+        fs::DataSource::FilePath(to),
+        job.file_num,
+        job.show_hidden,
+        job.is_remote,
+        can_enable_overwrite_detection(peer_version),
+    );
+    waiting.is_last_job = true;
+    waiting
+}
+
+/// Notices when this computer woke up or changed its network. The connection from before is dead
+/// then more often than not, and waiting half a minute for its timeout helps nobody.
+struct LinkWatch {
+    address: Option<std::net::IpAddr>,
+    wall: std::time::SystemTime,
+    mono: Instant,
+    suspect_since: Option<Instant>,
+}
+
+impl LinkWatch {
+    /// The peer tests the delay every second, so silence for this long means the link is gone.
+    const PATIENCE: Duration = Duration::from_secs(4);
+    const SLEEP: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            address: Self::local_address(),
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+            suspect_since: None,
+        }
+    }
+
+    /// The address packets leave from. Connecting a UDP socket only looks up the route.
+    fn local_address() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+    }
+
+    /// Call it regularly. True once the connection should be given up.
+    fn is_lost(&mut self, last_recv: Instant) -> bool {
+        self.check(
+            Self::local_address(),
+            std::time::SystemTime::now(),
+            Instant::now(),
+            last_recv,
+        )
+    }
+
+    fn check(
+        &mut self,
+        address: Option<std::net::IpAddr>,
+        wall: std::time::SystemTime,
+        mono: Instant,
+        last_recv: Instant,
+    ) -> bool {
+        // While the computer sleeps, wall time goes on. The monotonic clock may stop, and if it
+        // does not, the tick itself comes far too late.
+        let wall_gap = wall.duration_since(self.wall).unwrap_or_default();
+        let mono_gap = mono.saturating_duration_since(self.mono);
+        let slept = wall_gap.max(mono_gap) > Self::SLEEP;
+        // Without any network a new connection would fail as well: wait for the next address.
+        let moved = address.is_some() && address != self.address;
+        self.wall = wall;
+        self.mono = mono;
+        if address.is_some() {
+            self.address = address;
+        }
+        if slept || moved {
+            log::info!("Link in doubt, slept: {slept}, address changed: {moved}");
+            self.suspect_since = Some(mono);
+        }
+        match self.suspect_since {
+            Some(since) if last_recv > since => {
+                self.suspect_since = None;
+                false
+            }
+            Some(since) => mono.saturating_duration_since(since) >= Self::PATIENCE,
+            None => false,
+        }
+    }
+}
+
+/// Where to go on with a partial file. From the start when the peer cannot be told, older ones take
+/// offsets of 32 bits only, and when the part is complete: no further block would come to finish it.
+fn resume_offset(digest: &FileTransferDigest, peer_takes_64_bits: bool) -> u64 {
+    let have = digest.transferred_size;
+    if have < digest.file_size && (peer_takes_64_bits || have <= u32::MAX as u64) {
+        have
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Default)]
 struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
     inactive_counter: usize,
+    healthy_ticks: usize,
 }
 
 struct VideoThread {
@@ -3295,6 +3770,10 @@ struct VideoThread {
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+    dropped_frames: Arc<std::sync::atomic::AtomicU64>,
+    decode_ms_x10: Arc<std::sync::atomic::AtomicU32>,
+    keyframe_requests: Arc<std::sync::atomic::AtomicU64>,
+    awaiting_keyframe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for VideoThread {
@@ -3353,8 +3832,153 @@ mod tests {
     // A clipboard queued before this round's login stays here; what the login itself sends
     // through the same queue does not.
     #[tokio::test]
+    async fn input_from_before_the_login_is_never_replayed() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let input = |down: bool| {
+            let mut key = Message::new();
+            key.set_key_event(KeyEvent {
+                down,
+                ..Default::default()
+            });
+            let mut mouse = Message::new();
+            mouse.set_mouse_event(MouseEvent {
+                mask: (1 << 3) | if down { 1 } else { 2 },
+                ..Default::default()
+            });
+            [key, mouse]
+        };
+        assert!(!remote.is_connected);
+        for msg in input(true).into_iter().chain(input(false)) {
+            assert!(remote.handle_msg_from_ui(Data::Message(msg), &mut peer).await);
+        }
+        assert!(!arrives(&mut far).await, "input went out before the login");
+        remote.is_connected = true;
+        let [key, _] = input(true);
+        assert!(remote.handle_msg_from_ui(Data::Message(key), &mut peer).await);
+        assert!(arrives(&mut far).await);
+    }
+
+    #[test]
+    fn gives_up_soon_after_a_wake_or_a_network_change_only() {
+        let ip = |n| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let (w0, m0) = (std::time::SystemTime::now(), Instant::now());
+        let at = |s| (w0 + Duration::from_secs(s), m0 + Duration::from_secs(s));
+        let watch = || LinkWatch {
+            address: ip(1),
+            wall: w0,
+            mono: m0,
+            suspect_since: None,
+        };
+
+        // Silence alone is left to the ordinary timeout.
+        let mut w = watch();
+        assert!((1..29).all(|s| !w.check(ip(1), at(s).0, at(s).1, m0)));
+
+        // Another network, no data any more.
+        let mut w = watch();
+        assert!(!w.check(ip(2), at(1).0, at(1).1, m0));
+        assert!((2..5).all(|s| !w.check(ip(2), at(s).0, at(s).1, m0)));
+        assert!(w.check(ip(2), at(5).0, at(5).1, m0));
+
+        // Another network, but the connection survives, as through a VPN.
+        let mut w = watch();
+        w.check(ip(2), at(1).0, at(1).1, m0);
+        assert!((2..29).all(|s| !w.check(ip(2), at(s).0, at(s).1, at(s).1)));
+
+        // Offline is no reason to reconnect, being back is not one either while data flows.
+        let mut w = watch();
+        assert!((1..20).all(|s| !w.check(None, at(s).0, at(s).1, m0)));
+        assert!(!w.check(ip(1), at(20).0, at(20).1, m0));
+
+        // Asleep for an hour with a monotonic clock that stood still.
+        let mut w = watch();
+        assert!(!w.check(ip(1), at(3600).0, at(1).1, m0));
+        assert!(w.check(ip(1), at(3604).0, at(5).1, m0));
+    }
+
+    #[test]
+    fn resumes_only_where_the_protocol_can() {
+        let at = |transferred_size, file_size, wide| {
+            resume_offset(&FileTransferDigest {
+                transferred_size,
+                file_size,
+                ..Default::default()
+            }, wide)
+        };
+        assert_eq!(at(1, 10, false), 1);
+        assert_eq!(at(0, 10, true), 0);
+        assert_eq!(at(10, 10, true), 0);
+        let max = u32::MAX as u64;
+        assert_eq!(at(max, 1 << 40, false), max);
+        assert_eq!(at(max + 1, 1 << 40, false), 0);
+        assert_eq!(at(max + 1, 1 << 40, true), max + 1);
+    }
+
+    #[tokio::test]
+    async fn a_paused_upload_sends_nothing_and_continues_where_it_was() {
+        const SIZE: usize = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("olbel-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("a.zip");
+        let content: Vec<u8> = (0..SIZE).map(|i| (i / 7 % 251) as u8).collect();
+        std::fs::write(&file, &content).unwrap();
+        let (_, mut near, mut far) = remote_and_peer().await;
+        // Without overwrite detection a job sends without waiting for the peer.
+        let job = fs::TransferJob::new_read(
+            7,
+            fs::JobType::Generic,
+            "a.zip".to_owned(),
+            fs::DataSource::FilePath(file),
+            0,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut jobs = vec![job];
+        let mut paused = HashSet::new();
+        let mut received = Vec::new();
+        for round in 0..40 {
+            if round == 3 {
+                paused.insert(7);
+            } else if round == 20 {
+                assert_eq!(received.len(), before_pause(&content, &received));
+                paused.clear();
+            }
+            let (held, mut active) = split_paused(&mut jobs, &paused);
+            fs::handle_read_jobs(&mut active, &mut near).await.unwrap();
+            jobs = active;
+            jobs.extend(held);
+            while let Some(Ok(bytes)) = far.next_timeout(20).await {
+                assert!(!paused.contains(&7), "sent while paused");
+                let msg = Message::parse_from_bytes(&bytes).unwrap();
+                if let Some(file_response::Union::Block(b)) = msg.file_response().union.clone() {
+                    received.extend_from_slice(&b.data);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(jobs.is_empty());
+        assert!(received == content, "got {} bytes", received.len());
+    }
+
+    fn before_pause(content: &[u8], received: &[u8]) -> usize {
+        assert!(!received.is_empty() && received.len() < content.len());
+        assert!(content.starts_with(received));
+        received.len()
+    }
+
+    #[tokio::test]
     async fn a_clipboard_queued_before_this_rounds_login_is_dropped() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        use crate::flutter::sessions;
+        use hbb_common::rendezvous_proto::ConnType;
+        remote.handler.lc.write().unwrap().initialize(
+            "clipboard-round-test".into(), ConnType::DEFAULT_CONN, None, false, None, None, None, "",
+        );
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
+        sessions::set_test_desktop("clipboard-round-test", Some(Arc::new(remote.handler.clone())));
         assert!(!remote.is_connected);
         assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
         assert!(
@@ -3370,6 +3994,9 @@ mod tests {
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+        sessions::set_test_desktop("clipboard-round-test", None);
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        assert!(!arrives(&mut far).await, "clipboard escaped a closed session");
     }
 
     #[tokio::test]
@@ -3385,6 +4012,10 @@ mod tests {
                 frame_count: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
+                dropped_frames: Default::default(),
+                decode_ms_x10: Default::default(),
+                keyframe_requests: Default::default(),
+                awaiting_keyframe: Default::default(),
             },
         );
 

@@ -1165,14 +1165,14 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), true).await;
+                        break;
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
-                    }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), true).await;
-                        break;
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1304,10 +1304,15 @@ impl Connection<'_> {
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
                     if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
+                        let (target_bitrate, server_fps, encode_ms_x10) = {
+                            let qos = video_service::VIDEO_QOS.lock().unwrap_or_else(|e| e.into_inner());
+                            (qos.bitrate(), qos.fps(), qos.encode_ms_x10())
+                        };
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
+                            time: crate::server::video_qos::pack_test_delay_telemetry(server_fps, encode_ms_x10),
                             last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            target_bitrate,
                             ..Default::default()
                         });
                         conn.send(msg_out.into()).await;
@@ -1375,6 +1380,8 @@ impl Connection<'_> {
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
         let mut sent_keys = false;
+        let mut held = HeldButtons::default();
+        let mut last_mouse = None;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1385,7 +1392,34 @@ impl Connection<'_> {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
-                    MessageInput::Mouse(mouse_input) => {
+                    MessageInput::Mouse(mut mouse_input) => {
+                        let mut deferred = None;
+                        if (mouse_input.msg.mask & crate::input::MOUSE_TYPE_MASK)
+                            == crate::input::MOUSE_TYPE_MOVE
+                            && (mouse_input.msg.mask >> 3) == 0
+                        {
+                            while let Ok(next) = receiver.try_recv() {
+                                match next {
+                                    MessageInput::Mouse(next_m)
+                                        if (next_m.msg.mask & crate::input::MOUSE_TYPE_MASK)
+                                            == crate::input::MOUSE_TYPE_MOVE
+                                            && (next_m.msg.mask >> 3) == 0
+                                            && next_m.conn_id == mouse_input.conn_id
+                                            && next_m.simulate == mouse_input.simulate
+                                            && next_m.show_cursor == mouse_input.show_cursor
+                                            && next_m.msg.modifiers == mouse_input.msg.modifiers =>
+                                    {
+                                        mouse_input = next_m;
+                                    }
+                                    other => {
+                                        deferred = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        held.note(&mouse_input.msg);
+                        last_mouse = Some((mouse_input.conn_id, mouse_input.argb));
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1394,6 +1428,60 @@ impl Connection<'_> {
                             mouse_input.simulate,
                             mouse_input.show_cursor,
                         );
+                        if let Some(other) = deferred {
+                            match other {
+                                MessageInput::Mouse(mi) => {
+                                    held.note(&mi.msg);
+                                    handle_mouse(
+                                        &mi.msg,
+                                        mi.conn_id,
+                                        mi.username,
+                                        mi.argb,
+                                        mi.simulate,
+                                        mi.show_cursor,
+                                    )
+                                }
+                                MessageInput::Key((mut msg, press)) => {
+                                    sent_keys = true;
+                                    msg.press = false;
+                                    if press {
+                                        msg.down = true;
+                                    }
+                                    CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                                    handle_key(&msg);
+                                    if press {
+                                        msg.down = false;
+                                        handle_key(&msg);
+                                    }
+                                }
+                                MessageInput::Pointer((msg, id)) => handle_pointer(&msg, id),
+                                MessageInput::ReleaseKeys => release_pressed_keys(),
+                                MessageInput::BlockOn => {
+                                    let (ok, msg) = crate::platform::block_input(true);
+                                    if ok {
+                                        block_input_mode = true;
+                                    } else {
+                                        Self::send_block_input_error(
+                                            &tx,
+                                            back_notification::BlockInputState::BlkOnFailed,
+                                            msg,
+                                        );
+                                    }
+                                }
+                                MessageInput::BlockOff => {
+                                    let (ok, msg) = crate::platform::block_input(false);
+                                    if ok {
+                                        block_input_mode = false;
+                                    } else {
+                                        Self::send_block_input_error(
+                                            &tx,
+                                            back_notification::BlockInputState::BlkOffFailed,
+                                            msg,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     MessageInput::Key((mut msg, press)) => {
                         sent_keys = true;
@@ -1452,6 +1540,11 @@ impl Connection<'_> {
         // this thread starts before login, and the release also lifts keys other sessions hold.
         if sent_keys {
             release_pressed_keys();
+        }
+        if let Some((conn_id, argb)) = last_mouse {
+            for up in held.take() {
+                handle_mouse(&up, conn_id, String::new(), argb, true, false);
+            }
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
@@ -2138,6 +2231,17 @@ impl Connection<'_> {
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
         }
+        #[cfg(target_os = "macos")]
+        {
+            platform_additions.insert(
+                "macos_accessibility".into(),
+                json!(crate::platform::macos::is_process_trusted(false)),
+            );
+            platform_additions.insert(
+                "macos_locked".into(),
+                json!(crate::platform::macos::is_logon_screen()),
+            );
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             platform_additions.insert(
@@ -2174,7 +2278,9 @@ impl Connection<'_> {
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        if !platform_additions.is_empty() {
+        {
+            // Resuming a file past 4 GiB, see FileTransferSendConfirmRequest.
+            platform_additions.insert("offset64".into(), json!(true));
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
         }
 
@@ -2407,6 +2513,11 @@ impl Connection<'_> {
         } else if sub_service {
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
+            }
+            #[cfg(target_os = "macos")]
+            if self.privacy_mode && privacy_mode::macos::is_auto_notice() {
+                self.turn_on_privacy(privacy_mode::macos::PRIVACY_MODE_IMPL.to_owned())
+                    .await;
             }
         }
         true
@@ -3573,7 +3684,7 @@ impl Connection<'_> {
                         };
 
                         if let Some(key) = key {
-                            if is_press {
+                            if me.down || me.press {
                                 self.pressed_modifiers.insert(key);
                             } else {
                                 self.pressed_modifiers.remove(&key);
@@ -4048,7 +4159,7 @@ impl Connection<'_> {
                                         id: r.id,
                                         file_num: r.file_num,
                                         skip: r.skip(),
-                                        offset_blk: r.offset_blk(),
+                                        offset_blk: fs::confirmed_offset(&r).unwrap_or(0),
                                         conn_id: self.inner.id(),
                                     });
                                 } else {
@@ -6055,10 +6166,26 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
+        for modifier in self.pressed_modifiers.drain() {
+            let ck = match modifier {
+                rdev::Key::ShiftLeft => Some(ControlKey::Shift),
+                rdev::Key::ShiftRight => Some(ControlKey::RShift),
+                rdev::Key::ControlLeft => Some(ControlKey::Control),
+                rdev::Key::ControlRight => Some(ControlKey::RControl),
+                rdev::Key::Alt => Some(ControlKey::Alt),
+                rdev::Key::AltGr => Some(ControlKey::RAlt),
+                rdev::Key::MetaLeft => Some(ControlKey::Meta),
+                rdev::Key::MetaRight => Some(ControlKey::RWin),
+                _ => None,
+            };
+            if let Some(ck) = ck {
+                let mut ke = KeyEvent::new();
+                ke.down = false;
+                ke.press = false;
+                ke.set_control_key(ck);
+                self.tx_input.send(MessageInput::Key((ke, false))).ok();
+            }
         }
-        self.pressed_modifiers.clear();
     }
 
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
@@ -7149,11 +7276,45 @@ impl Retina {
         {
             return;
         }
-        let Some(d) = self.displays.get(current) else {
+        let target = self
+            .displays
+            .get(current)
+            .filter(|d| {
+                let s = d.scale.max(1.0);
+                let w = if current >= self.displays.len() {
+                    (d.width as f64 / s) as i32
+                } else {
+                    d.width
+                };
+                let h = if current >= self.displays.len() {
+                    (d.height as f64 / s) as i32
+                } else {
+                    d.height
+                };
+                e.x >= d.x && e.y >= d.y && e.x < d.x + w && e.y < d.y + h
+            })
+            .or_else(|| {
+                let all_mode = current >= self.displays.len();
+                self.displays.iter().find(|d| {
+                    let s = d.scale.max(1.0);
+                    let w = if all_mode {
+                        (d.width as f64 / s) as i32
+                    } else {
+                        d.width
+                    };
+                    let h = if all_mode {
+                        (d.height as f64 / s) as i32
+                    } else {
+                        d.height
+                    };
+                    e.x >= d.x && e.y >= d.y && e.x < d.x + w && e.y < d.y + h
+                })
+            });
+        let Some(d) = target else {
             return;
         };
         let s = d.scale;
-        if s > 1.0 && e.x >= d.x && e.y >= d.y && e.x < d.x + d.width && e.y < d.y + d.height {
+        if s > 1.0 && current < self.displays.len() {
             e.x = d.x + ((e.x - d.x) as f64 / s) as i32;
             e.y = d.y + ((e.y - d.y) as f64 / s) as i32;
         }
@@ -7161,11 +7322,18 @@ impl Retina {
 
     #[inline]
     fn on_cursor_pos(&mut self, pos: &CursorPosition, current: usize) -> Option<Message> {
-        let Some(d) = self.displays.get(current) else {
-            return None;
-        };
+        let d = self.displays.get(current).or_else(|| {
+            self.displays.iter().find(|d| {
+                let s = d.scale.max(1.0);
+                pos.x >= d.x
+                    && pos.y >= d.y
+                    && (pos.x - d.x) as f64 * s < d.width as f64
+                    && (pos.y - d.y) as f64 * s < d.height as f64
+            })
+        })?;
         let s = d.scale;
         if s > 1.0
+            && current < self.displays.len()
             && pos.x >= d.x
             && pos.y >= d.y
             && (pos.x - d.x) as f64 * s < d.width as f64
