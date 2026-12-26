@@ -15,7 +15,7 @@ use hbb_common::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::{Mutex, RwLock},
-        time::{interval, Duration},
+        time::{interval, interval_at, Duration, Instant},
     },
     ResultType,
 };
@@ -25,12 +25,43 @@ use std::{
     io::prelude::*,
     io::Error,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
 };
 
 type Usage = (usize, usize, usize, usize);
-type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>);
+type WaitingPeer = (Arc<()>, RelayStream);
+
+enum RelayStream {
+    Tcp(FramedStream),
+    Ws(tokio_tungstenite::WebSocketStream<TcpStream>),
+}
+
+impl RelayStream {
+    fn set_max_packet_length(&mut self, n: usize) {
+        match self {
+            Self::Tcp(s) => s.codec_mut().set_max_packet_length(n),
+            Self::Ws(s) => s.set_config(|c| {
+                c.max_message_size = Some(n.min(WS_DEFAULT_MAX_MESSAGE_SIZE));
+                c.max_frame_size = Some(n.min(WS_DEFAULT_MAX_FRAME_SIZE));
+            }),
+        }
+    }
+
+    async fn recv_request(&mut self) -> Option<Result<BytesMut, Error>> {
+        match self {
+            Self::Tcp(s) => s.next().await,
+            Self::Ws(s) => StreamTrait::recv(s).await,
+        }
+    }
+
+    fn into_boxed(self) -> Box<dyn StreamTrait> {
+        match self {
+            Self::Tcp(s) => Box::new(s),
+            Self::Ws(s) => Box::new(s),
+        }
+    }
+}
 
 lazy_static::lazy_static! {
     static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
@@ -48,7 +79,7 @@ static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // i
 // for a leg that stays framed.
 const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
 // Fixed at the handshake, so it is sized for the session a websocket leg carries once paired.
-const WS_BUFFER_SIZE: usize = 64 << 10;
+const WS_BUFFER_SIZE: usize = 256 << 10;
 // tungstenite's defaults, so lifting the bound restores the transport rather than widening it.
 const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 64 << 20;
 const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
@@ -476,18 +507,17 @@ async fn make_pair(
             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
         )
         .await??;
-        make_pair_(ws_stream, addr, key, limiter).await;
+        make_pair_(RelayStream::Ws(ws_stream), addr, key, limiter).await;
     } else {
-        make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
+        make_pair_(RelayStream::Tcp(FramedStream::from(stream, addr)), addr, key, limiter).await;
     }
     Ok(())
 }
 
 /// Checks a configured relay key and pairs a request with a waiting connection.
-async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
-    let mut stream = stream;
+async fn make_pair_(mut stream: RelayStream, addr: SocketAddr, key: &str, limiter: Limiter) {
     stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv_request()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
@@ -496,22 +526,39 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                 }
                 if !rf.uuid.is_empty() {
                     let mut peers = PEERS.lock().await;
-                    if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
+                    if let Some((_, peer)) = peers.remove(&rf.uuid) {
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
-                        if !stream.is_ws() && !peer.is_ws() {
-                            peer.set_raw();
-                            stream.set_raw();
-                            log::info!("Both are raw");
-                        } else {
-                            // A leg that stays framed now carries session data.
-                            peer.set_max_packet_length(usize::MAX);
-                            stream.set_max_packet_length(usize::MAX);
-                        }
-                        if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
-                        {
+                        let result = match (stream, peer) {
+                            (RelayStream::Ws(mut ws_a), RelayStream::Ws(mut ws_b)) => {
+                                ws_a.set_config(|c| {
+                                    c.max_message_size = Some(WS_DEFAULT_MAX_MESSAGE_SIZE);
+                                    c.max_frame_size = Some(WS_DEFAULT_MAX_FRAME_SIZE);
+                                });
+                                ws_b.set_config(|c| {
+                                    c.max_message_size = Some(WS_DEFAULT_MAX_MESSAGE_SIZE);
+                                    c.max_frame_size = Some(WS_DEFAULT_MAX_FRAME_SIZE);
+                                });
+                                relay_ws_pair(addr, ws_a, ws_b, limiter, id.clone()).await
+                            }
+                            (a, b) => {
+                                let mut a_box = a.into_boxed();
+                                let mut b_box = b.into_boxed();
+                                if !a_box.is_ws() && !b_box.is_ws() {
+                                    b_box.set_raw();
+                                    a_box.set_raw();
+                                    log::info!("Both are raw");
+                                } else {
+                                    // A leg that stays framed now carries session data.
+                                    b_box.set_max_packet_length(usize::MAX);
+                                    a_box.set_max_packet_length(usize::MAX);
+                                }
+                                relay(addr, &mut *a_box, &mut b_box, limiter, id.clone()).await
+                            }
+                        };
+                        if let Err(err) = result {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
                             log::info!("Relay of {} closed", addr);
@@ -520,7 +567,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         let generation = Arc::new(());
-                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
+                        peers.insert(rf.uuid.clone(), (generation.clone(), stream));
                         drop(peers);
                         sleep(30.).await;
                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
@@ -531,8 +578,189 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
     }
 }
 
+/// Forwards a paired WebSocket relay concurrently in both directions without copying payloads.
+async fn relay_ws_pair(
+    addr: SocketAddr,
+    ws_a: tokio_tungstenite::WebSocketStream<TcpStream>,
+    ws_b: tokio_tungstenite::WebSocketStream<TcpStream>,
+    total_limiter: Limiter,
+    id: String,
+) -> ResultType<()> {
+    let ip = addr.ip().to_string();
+    let unmapped = hbb_common::try_into_v4(addr).ip().to_string();
+    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&unmapped);
+
+    let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
+    let limiter = <Limiter>::new(sb);
+    let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
+    let downgrade_threshold =
+        (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize;
+
+    let (a_tx, a_rx) = ws_a.split();
+    let (b_tx, b_rx) = ws_b.split();
+
+    let start = std::time::Instant::now();
+    let last_active_ms = Arc::new(AtomicU64::new(0));
+    let window_bits = Arc::new(AtomicUsize::new(0));
+    let total_bits = Arc::new(AtomicUsize::new(0));
+    let downgrade = Arc::new(AtomicBool::new(false));
+    let blacked = Arc::new(AtomicBool::new(false));
+
+    let a_tx = Arc::new(Mutex::new(a_tx));
+    let b_tx = Arc::new(Mutex::new(b_tx));
+
+    async fn forward_dir(
+        mut rx: hbb_common::futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<TcpStream>,
+        >,
+        tx: Arc<
+            Mutex<
+                hbb_common::futures_util::stream::SplitSink<
+                    tokio_tungstenite::WebSocketStream<TcpStream>,
+                    tungstenite::Message,
+                >,
+            >,
+        >,
+        limiter: Limiter,
+        blacklist_limiter: Limiter,
+        total_limiter: Limiter,
+        start: std::time::Instant,
+        last_active_ms: Arc<AtomicU64>,
+        window_bits: Arc<AtomicUsize>,
+        total_bits: Arc<AtomicUsize>,
+        downgrade: Arc<AtomicBool>,
+        blacked: Arc<AtomicBool>,
+    ) -> ResultType<()> {
+        while let Some(msg) = rx.next().await {
+            let msg = msg.map_err(|e| Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            match msg {
+                tungstenite::Message::Binary(bytes) => {
+                    last_active_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let nb = bytes.len() * 8;
+                    // Never block tiny interactive input/control frames (<= 1 KiB) behind a bulk video
+                    // token-bucket wait; still count their bits in total_bits/window_bits/USAGE.
+                    if bytes.len() > 1024 {
+                        if blacked.load(Ordering::Relaxed) || downgrade.load(Ordering::Relaxed) {
+                            blacklist_limiter.consume(nb).await;
+                        } else {
+                            limiter.consume(nb).await;
+                        }
+                        total_limiter.consume(nb).await;
+                    }
+                    total_bits.fetch_add(nb, Ordering::Relaxed);
+                    window_bits.fetch_add(nb, Ordering::Relaxed);
+                    if !bytes.is_empty() {
+                        let mut guard = tx.lock().await;
+                        timeout(30_000, guard.send(tungstenite::Message::Binary(bytes))).await??;
+                    }
+                }
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {
+                    last_active_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                tungstenite::Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let ab = forward_dir(
+        a_rx,
+        b_tx.clone(),
+        limiter.clone(),
+        blacklist_limiter.clone(),
+        total_limiter.clone(),
+        start,
+        last_active_ms.clone(),
+        window_bits.clone(),
+        total_bits.clone(),
+        downgrade.clone(),
+        blacked.clone(),
+    );
+    let ba = forward_dir(
+        b_rx,
+        a_tx.clone(),
+        limiter,
+        blacklist_limiter,
+        total_limiter,
+        start,
+        last_active_ms.clone(),
+        window_bits.clone(),
+        total_bits.clone(),
+        downgrade.clone(),
+        blacked.clone(),
+    );
+
+    let watchdog = async {
+        let mut timer = interval_at(
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let mut last_tick = std::time::Instant::now();
+        let mut last_ping_ms = 0u64;
+        let mut highest_s = 0usize;
+        let mut elapsed_ms = 0usize;
+        loop {
+            timer.tick().await;
+            let now_ms = start.elapsed().as_millis() as u64;
+            let active_ms = last_active_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(active_ms) > 30_000 {
+                bail!("Timeout");
+            }
+            if now_ms.saturating_sub(active_ms) >= 15_000
+                && now_ms.saturating_sub(last_ping_ms) >= 15_000
+            {
+                last_ping_ms = now_ms;
+                if let Ok(mut g) = a_tx.try_lock() {
+                    let _ = timeout(3_000, g.send(tungstenite::Message::Ping(Bytes::new()))).await;
+                }
+                if let Ok(mut g) = b_tx.try_lock() {
+                    let _ = timeout(3_000, g.send(tungstenite::Message::Ping(Bytes::new()))).await;
+                }
+            }
+            if listed(&*BLOCKLIST.read().await) {
+                log::info!("{} blocked", ip);
+                break;
+            }
+            blacked.store(listed(&*BLACKLIST.read().await), Ordering::Relaxed);
+            let dt = last_tick.elapsed().as_millis().max(1) as usize;
+            last_tick = std::time::Instant::now();
+            let bits_s = window_bits.swap(0, Ordering::Relaxed);
+            let speed = bits_s / dt;
+            if speed > highest_s {
+                highest_s = speed;
+            }
+            elapsed_ms += dt;
+            let total = total_bits.load(Ordering::Relaxed);
+            USAGE
+                .write()
+                .await
+                .insert(id.clone(), (elapsed_ms, total, highest_s, speed));
+            if elapsed_ms > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
+                && !downgrade.load(Ordering::Relaxed)
+                && total > elapsed_ms * downgrade_threshold
+            {
+                downgrade.store(true, Ordering::Relaxed);
+                log::info!(
+                    "Downgrade {}, exceed downgrade threshold {}bit/ms in {}ms",
+                    id,
+                    downgrade_threshold,
+                    elapsed_ms
+                );
+            }
+        }
+        Ok(())
+    };
+
+    tokio::select! {
+        r = ab => r,
+        r = ba => r,
+        r = watchdog => r,
+    }
+}
+
 /// Removes a waiting connection only if it still owns the requested pair ID.
-fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
+fn expire_waiter<T>(peers: &mut HashMap<String, (Arc<()>, T)>, id: &str, generation: &Arc<()>) {
     if peers.get(id).map(|(current, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
         peers.remove(id);
     }
@@ -541,7 +769,7 @@ fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation:
 /// Forwards traffic in both directions while enforcing relay limits and timeouts.
 async fn relay(
     addr: SocketAddr,
-    stream: &mut impl StreamTrait,
+    stream: &mut (impl StreamTrait + ?Sized),
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
     id: String,
@@ -982,7 +1210,7 @@ mod waiter_tests {
     fn old_waiter_cannot_expire_a_reused_pair_id() {
         let old = Arc::new(());
         let current = Arc::new(());
-        let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
+        let mut peers: HashMap<String, (Arc<()>, Box<dyn StreamTrait>)> = HashMap::new();
         peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream)));
         expire_waiter(&mut peers, "pair", &old);
         assert!(peers.contains_key("pair"));
