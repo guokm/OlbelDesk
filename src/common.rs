@@ -1301,12 +1301,11 @@ fn get_api_server_(api: String, custom: String) -> String {
             return lic.api.clone();
         }
     }
-    if !api.is_empty() {
+    if !api.is_empty() && !crate::brand::has_no_api(&api) {
         return api.to_owned();
     }
     let s0 = get_custom_rendezvous_server(custom);
-    // Our server has no account API; an address here would only produce failing requests.
-    if s0 == crate::brand::RENDEZVOUS_SERVER {
+    if crate::brand::has_no_api(&s0) {
         return String::new();
     }
     if !s0.is_empty() {

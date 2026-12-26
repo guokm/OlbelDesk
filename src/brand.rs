@@ -17,6 +17,9 @@ pub const ORG: &str = "com.olbel";
 /// without it. The key is the content of `id_ed25519.pub` on the server.
 pub const RENDEZVOUS_SERVER: &str = env!("OLBEL_SERVER");
 pub const SERVER_PUB_KEY: &str = env!("OLBEL_SERVER_PUB_KEY");
+/// "Y": reach the server through its HTTPS reverse proxy (wss on port 443) by default. Needs a
+/// domain, and sends every session through the relay.
+const WEBSOCKET: &str = env!("OLBEL_WEBSOCKET");
 
 #[cfg(not(debug_assertions))]
 const _: () = assert!(
@@ -34,6 +37,27 @@ pub fn apply() {
         .write()
         .unwrap()
         .insert("disable-account".to_owned(), "Y".to_owned());
+    // Fit the remote screen into the window. At the upstream default, original size, a larger
+    // screen scrolls along with the mouse, which reads as "I cannot click anything".
+    config::DEFAULT_DISPLAY_SETTINGS
+        .write()
+        .unwrap()
+        .insert("view_style".to_owned(), "adaptive".to_owned());
+    if WEBSOCKET == "Y" {
+        let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
+        defaults.insert("allow-websocket".to_owned(), "Y".to_owned());
+        // hbb_common picks wss over ws only when the API server is https.
+        defaults.insert("api-server".to_owned(), api_placeholder());
+    }
+}
+
+fn api_placeholder() -> String {
+    format!("https://{RENDEZVOUS_SERVER}")
+}
+
+/// Our server has no account API: requests to it would only fail.
+pub fn has_no_api(server: &str) -> bool {
+    server == RENDEZVOUS_SERVER || server == api_placeholder()
 }
 
 pub fn display_name() -> String {

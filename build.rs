@@ -95,7 +95,7 @@ fn load_brand_server() {
     const FILE: &str = "brand.local.env";
     println!("cargo:rerun-if-changed={FILE}");
     let file = std::fs::read_to_string(FILE).unwrap_or_default();
-    for name in ["OLBEL_SERVER", "OLBEL_SERVER_PUB_KEY"] {
+    for name in ["OLBEL_SERVER", "OLBEL_SERVER_PUB_KEY", "OLBEL_WEBSOCKET"] {
         println!("cargo:rerun-if-env-changed={name}");
         let value = std::env::var(name).unwrap_or_else(|_| {
             file.lines()
