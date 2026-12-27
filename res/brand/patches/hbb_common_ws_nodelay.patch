@@ -1,22 +1,82 @@
+diff --git a/src/stream.rs b/src/stream.rs
+index 126d08a..a117c5e 100644
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -60,6 +60,15 @@ impl Stream {
+         }
+     }
+ 
++    /// For large messages where the caller goes on reading: over WebSocket it does not wait until
++    /// the message is out, `next` sends it. Elsewhere the same as `send`.
++    pub async fn queue(&mut self, msg: &impl crate::protobuf::Message) -> ResultType<()> {
++        match self {
++            Stream::WebSocket(s) => s.queue(msg),
++            _ => self.send(msg).await,
++        }
++    }
++
+     #[inline]
+     pub async fn send_raw(&mut self, bytes: Vec<u8>) -> ResultType<()> {
+         match self {
 diff --git a/src/websocket.rs b/src/websocket.rs
-index 02f0b12..f3a9d71 100644
+index 02f0b12..0378e5d 100644
 --- a/src/websocket.rs
 +++ b/src/websocket.rs
-@@ -151,7 +151,12 @@ impl WsFramedStream {
+@@ -15,6 +15,8 @@ use async_recursion::async_recursion;
+ use bytes::{Bytes, BytesMut};
+ use futures::{future::Either, SinkExt, StreamExt};
+ use std::{
++    collections::VecDeque,
++    future::Future,
+     io::{self, Error, ErrorKind},
+     net::SocketAddr,
+     pin::Pin,
+@@ -80,13 +82,30 @@ type WsStream = Either<
+     WebSocketStream<MaybeTlsStream<DynTcpStream>>,
+ >;
+ 
++/// For a queued message on a stream without a send timeout.
++const QUEUE_TIMEOUT_MS: u64 = 18_000;
++
++/// `base` for the peer to react, plus the time the message itself needs at 32 KB/s.
++#[inline]
++fn send_timeout_ms(base: u64, len: usize) -> u64 {
++    base + len as u64 / 32
++}
++
+ pub struct WsFramedStream {
+     stream: WsStream,
+     addr: SocketAddr,
+     encrypt: Option<Encrypt>,
+     send_timeout: u64,
++    /// What arrived while a send was waiting, for `next`.
++    inbox: VecDeque<Option<Result<WsMessage, tungstenite::Error>>>,
++    inbox_bytes: usize,
++    /// Set while messages from `queue` are on their way: when to give up on them.
++    queued_until: Option<Pin<Box<tokio::time::Sleep>>>,
+ }
+ 
++/// How much a waiting send takes in before it leaves the rest to the network.
++const MAX_INBOX_BYTES: usize = 64 << 20;
++
+ impl WsFramedStream {
+     #[inline]
+     fn get_connector(
+@@ -151,7 +170,12 @@ impl WsFramedStream {
          danger_accept_invalid_cert: Option<bool>,
          original_danger_accept_invalid_certs: Option<bool>,
      ) -> ResultType<(WsStream, SocketAddr)> {
 -        let ws_config = None;
-+        // Match hbbr's 256 KiB buffers and bound tungstenite write buffering for 443 WSS relay.
++        // Match hbbr's 256 KiB buffers. No bound on the write buffer: every send is flushed before
++        // the next, and a message refused for its size leaves the encryption out of step.
 +        let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
 +        cfg.read_buffer_size = 256 << 10;
 +        cfg.write_buffer_size = 256 << 10;
-+        cfg.max_write_buffer_size = 4 << 20;
 +        let ws_config = Some(cfg);
          let request = url
              .into_client_request()
              .map_err(|e| Error::new(ErrorKind::Other, e))?;
-@@ -200,7 +205,8 @@ impl WsFramedStream {
+@@ -200,7 +224,8 @@ impl WsFramedStream {
              .await??
              .map(Either::Right)
          } else {
@@ -26,3 +86,274 @@ index 02f0b12..f3a9d71 100644
              timeout(
                  Duration::from_millis(ms_timeout),
                  connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
+@@ -313,6 +338,9 @@ impl WsFramedStream {
+             addr,
+             encrypt: None,
+             send_timeout: ms_timeout,
++            inbox: VecDeque::new(),
++            inbox_bytes: 0,
++            queued_until: None,
+         };
+ 
+         Ok(ws)
+@@ -385,22 +413,105 @@ impl WsFramedStream {
+     }
+ 
+     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
+-        let msg = WsMessage::Binary(bytes);
++        if self.queued_until.is_some() {
++            // Behind what is queued. Waiting would hold up the caller for all of it.
++            return self.queue_bytes(bytes);
++        }
++        let ms = send_timeout_ms(self.send_timeout, bytes.len());
++        self.stream.start_send_unpin(WsMessage::Binary(bytes))?;
+         if self.send_timeout > 0 {
+-            timeout(
+-                Duration::from_millis(self.send_timeout),
+-                self.stream.send(msg),
+-            )
+-            .await??
++            timeout(Duration::from_millis(ms), self.flush_while_reading()).await??;
+         } else {
+-            self.stream.send(msg).await?
++            self.flush_while_reading().await?;
++        }
++        Ok(())
++    }
++
++    /// Hands over a large message without waiting until it is out. The caller has to keep calling
++    /// `next`, which does the sending and reports a failure.
++    pub fn queue(&mut self, msg: &impl Message) -> ResultType<()> {
++        let mut msg = msg.write_to_bytes()?;
++        if let Some(key) = self.encrypt.as_mut() {
++            msg = key.enc(&msg);
++        }
++        self.queue_bytes(Bytes::from(msg))
++    }
++
++    fn queue_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
++        let base = if self.send_timeout > 0 {
++            self.send_timeout
++        } else {
++            QUEUE_TIMEOUT_MS
+         };
++        let until = tokio::time::Instant::now()
++            + Duration::from_millis(send_timeout_ms(base, bytes.len()));
++        self.stream.start_send_unpin(WsMessage::Binary(bytes))?;
++        match &mut self.queued_until {
++            Some(sleep) => {
++                if until > sleep.deadline() {
++                    sleep.as_mut().reset(until);
++                }
++            }
++            None => self.queued_until = Some(Box::pin(tokio::time::sleep_until(until))),
++        }
+         Ok(())
+     }
+ 
++    /// hbbr up to 1.1 forwards both directions in one task: while it waits for us to take a video
++    /// frame it takes nothing from us. A send that does not read meanwhile waits forever.
++    async fn flush_while_reading(&mut self) -> Result<(), tungstenite::Error> {
++        futures::future::poll_fn(|cx| {
++            if let Poll::Ready(res) = self.stream.poll_flush_unpin(cx) {
++                return Poll::Ready(res);
++            }
++            while self.inbox_bytes < MAX_INBOX_BYTES {
++                match self.stream.poll_next_unpin(cx) {
++                    Poll::Ready(Some(Ok(msg))) => {
++                        self.inbox_bytes += msg.len();
++                        self.inbox.push_back(Some(Ok(msg)));
++                    }
++                    Poll::Ready(end) => {
++                        // `next` tells why.
++                        self.inbox.push_back(end);
++                        return Poll::Ready(Err(tungstenite::Error::ConnectionClosed));
++                    }
++                    Poll::Pending => break,
++                }
++            }
++            Poll::Pending
++        })
++        .await
++    }
++
++    /// The next message, sending what is queued meanwhile. Loses nothing when dropped.
++    async fn next_ws(&mut self) -> Option<Result<WsMessage, tungstenite::Error>> {
++        futures::future::poll_fn(|cx| {
++            if let Some(until) = &mut self.queued_until {
++                match self.stream.poll_flush_unpin(cx) {
++                    Poll::Ready(Ok(())) => self.queued_until = None,
++                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
++                    Poll::Pending => {
++                        if until.as_mut().poll(cx).is_ready() {
++                            let err = Error::new(ErrorKind::TimedOut, "sending took too long");
++                            return Poll::Ready(Some(Err(err.into())));
++                        }
++                    }
++                }
++            }
++            if let Some(msg) = self.inbox.pop_front() {
++                if let Some(Ok(msg)) = &msg {
++                    self.inbox_bytes -= msg.len();
++                }
++                return Poll::Ready(msg);
++            }
++            self.stream.poll_next_unpin(cx)
++        })
++        .await
++    }
++
+     #[inline]
+     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
+-        while let Some(msg) = self.stream.next().await {
++        while let Some(msg) = self.next_ws().await {
+             let msg = match msg {
+                 Ok(msg) => msg,
+                 Err(e) => {
+@@ -593,9 +704,146 @@ mod tests {
+             addr,
+             encrypt: None,
+             send_timeout: 0,
++            inbox: VecDeque::new(),
++            inbox_bytes: 0,
++            queued_until: None,
+         }
+     }
+ 
++    // A refused message still uses up an encryption sequence number, so the peer cannot read
++    // anything after it. Pasted files travel in blocks of 4 MiB plus their headers.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_large_encrypted_messages_keep_the_stream_usable() {
++        sodiumoxide::init().expect("failed to initialize sodiumoxide");
++        let key = || Key([0x42; sodiumoxide::crypto::secretbox::KEYBYTES]);
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("ws://{}", listener.local_addr().unwrap());
++        let sizes = [10usize, (4 << 20) + 100, 9 << 20, 10];
++        let server = tokio::spawn(async move {
++            let (tcp, _) = listener.accept().await.unwrap();
++            let mut stream = tokio_tungstenite::accept_async(tcp).await.unwrap();
++            let mut enc = Encrypt::new(key());
++            let mut got = vec![];
++            while got.len() < 4 {
++                let Some(Ok(WsMessage::Binary(data))) = stream.next().await else {
++                    break;
++                };
++                let mut bytes = BytesMut::from(&data[..]);
++                enc.dec(&mut bytes).unwrap();
++                got.push(bytes.len());
++            }
++            got
++        });
++        let mut client = WsFramedStream::new(url, None, 10_000).await.unwrap();
++        client.set_key(key());
++        for n in sizes {
++            client.send_raw(vec![7; n]).await.unwrap();
++        }
++        assert_eq!(server.await.unwrap(), sizes);
++    }
++
++    /// A relay like hbbr up to 1.1: one task for both directions, so it takes nothing from a side
++    /// that does not read. Behind it a peer that sends video without a pause. Returns the address
++    /// and what the peer received.
++    async fn busy_relay() -> (String, tokio::sync::oneshot::Receiver<Vec<usize>>) {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("ws://{}", listener.local_addr().unwrap());
++        let (tx, rx) = tokio::sync::oneshot::channel();
++        tokio::spawn(async move {
++            let (tcp, _) = listener.accept().await.unwrap();
++            let mut client = tokio_tungstenite::accept_async(tcp).await.unwrap();
++            let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
++            tokio::spawn(async move {
++                while video_tx.send(Bytes::from(vec![1; 100_000])).await.is_ok() {}
++            });
++            let mut got = vec![];
++            while got.iter().sum::<usize>() < (3 << 20) + 5 {
++                tokio::select! {
++                    Some(frame) = video_rx.recv() => {
++                        if client.send(WsMessage::Binary(frame)).await.is_err() { return; }
++                    }
++                    msg = client.next() => match msg {
++                        Some(Ok(WsMessage::Binary(data))) => got.push(data.len()),
++                        _ => return,
++                    }
++                }
++            }
++            tx.send(got).ok();
++            while client.next().await.is_some() {}
++        });
++        (url, rx)
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_sending_much_does_not_wait_for_a_relay_that_waits_for_us() {
++        let (url, got) = busy_relay().await;
++        let mut client = WsFramedStream::new(url, None, 5_000).await.unwrap();
++        // The video piles up until the relay cannot go on.
++        tokio::time::sleep(Duration::from_millis(500)).await;
++        timeout(Duration::from_secs(4), client.send_raw(vec![7; 3 << 20]))
++            .await
++            .expect("stuck")
++            .unwrap();
++        client.send_raw(vec![7; 5]).await.unwrap();
++        assert_eq!(got.await.unwrap(), [3 << 20, 5]);
++        // Nothing that came in meanwhile is lost.
++        assert_eq!(client.next().await.unwrap().unwrap().len(), 100_000);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_queued_messages_go_out_while_reading() {
++        let (url, mut got) = busy_relay().await;
++        let mut client = WsFramedStream::new(url, None, 5_000).await.unwrap();
++        tokio::time::sleep(Duration::from_millis(500)).await;
++        let start = std::time::Instant::now();
++        client.queue_bytes(vec![7; 3 << 20].into()).unwrap();
++        // Input typed meanwhile keeps its place and does not wait either.
++        client.send_raw(vec![7; 5]).await.unwrap();
++        assert!(start.elapsed() < Duration::from_millis(200));
++        let mut frames = 0;
++        let received = loop {
++            tokio::select! {
++                msg = client.next() => {
++                    assert_eq!(msg.unwrap().unwrap().len(), 100_000);
++                    frames += 1;
++                }
++                // Dropping `next` again and again loses nothing.
++                _ = tokio::time::sleep(Duration::from_micros(50)) => {}
++            }
++            if let Ok(received) = got.try_recv() {
++                break received;
++            }
++            assert!(start.elapsed() < Duration::from_secs(10), "stuck");
++        };
++        assert_eq!(received, [3 << 20, 5]);
++        assert!(frames > 0);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_a_queued_message_nobody_takes_ends_the_stream() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("ws://{}", listener.local_addr().unwrap());
++        let _server = tokio::spawn(async move {
++            let (tcp, _) = listener.accept().await.unwrap();
++            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++            tokio::time::sleep(Duration::from_secs(60)).await;
++        });
++        let mut client = WsFramedStream::new(url, None, 5_000).await.unwrap();
++        client.set_send_timeout(100);
++        // More than the system buffers hold.
++        client.queue_bytes(vec![7; 32 << 20].into()).unwrap();
++        client.queued_until.as_mut().unwrap().as_mut()
++            .reset(tokio::time::Instant::now() + Duration::from_millis(300));
++        let err = timeout(Duration::from_secs(3), client.next()).await.expect("stuck");
++        assert_eq!(err.unwrap().unwrap_err().kind(), ErrorKind::TimedOut);
++    }
++
++    #[test]
++    fn test_send_timeout_grows_with_the_message() {
++        assert_eq!(send_timeout_ms(18_000, 100), 18_003);
++        assert_eq!(send_timeout_ms(18_000, 4 << 20), 18_000 + 131_072);
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn test_secured_stream_rejects_plaintext_text() {
+         sodiumoxide::init().expect("failed to initialize sodiumoxide");

@@ -135,7 +135,7 @@ pub const SCRAP_X11_REQUIRED: &str = "x11 expected";
 pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
 
 #[cfg(not(target_os = "linux"))]
-pub const AUDIO_BUFFER_MS: usize = 3000;
+pub const AUDIO_BUFFER_MS: usize = 320;
 
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -824,18 +824,17 @@ impl Client {
         // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
-        let dns = connect_stages::time_dns(&rendezvous_server).await;
         let mut start = Instant::now();
-        if !matches!(conn_type, ConnType::PORT_FORWARD | ConnType::RDP) {
-            connect_stages::begin_relay(&rendezvous_server);
-        }
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
-        interface.get_lch().write().unwrap().stages = ConnectStages {
-            dns,
-            signal: connect_stages::ms(start),
-            ..Default::default()
+        // Start an isolated, per-attempt relay pre-connect in parallel with the rendezvous
+        // handshake. Dropping this handle on error/cancel/direct-win aborts only this attempt.
+        let mut relay_head_start = if !matches!(conn_type, ConnType::PORT_FORWARD | ConnType::RDP) {
+            connect_stages::RelayHeadStart::begin(&rendezvous_server)
+        } else {
+            None
         };
-        let asked = Instant::now();
+        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let mut signal_ms = connect_stages::ms(start);
+        let mut asked = Instant::now();
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -843,9 +842,18 @@ impl Client {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
+                let retry_start = Instant::now();
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
+                    signal_ms = connect_stages::ms(retry_start);
+                    asked = Instant::now();
                     rendezvous_server = server;
+                    relay_head_start = if !matches!(conn_type, ConnType::PORT_FORWARD | ConnType::RDP)
+                    {
+                        connect_stages::RelayHeadStart::begin(&rendezvous_server)
+                    } else {
+                        None
+                    };
                     break;
                 }
             }
@@ -853,6 +861,11 @@ impl Client {
         } else if !contained {
             crate::refresh_rendezvous_server();
         }
+        interface.get_lch().write().unwrap().stages = ConnectStages {
+            dns: None,
+            signal: signal_ms,
+            ..Default::default()
+        };
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
         let mut my_addr = socket.local_addr();
@@ -1059,6 +1072,8 @@ impl Client {
                                 }
                             }
                             log::info!("{} Hole Punched {} = {}", punch_type, peer, peer_addr);
+                            interface.get_lch().write().unwrap().stages.peer =
+                                connect_stages::ms(asked);
                             break 'punch_attempts;
                         }
                     }
@@ -1143,14 +1158,27 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
+                        let relay_head_start_opt = relay_head_start.take();
+                        let relay_started = Instant::now();
+                        let lch_for_relay = interface.get_lch().clone();
+                        let peer_for_relay = peer.clone();
+                        let key_for_relay = key.clone();
+                        let fut = async move {
+                            let (conn, hit) = Self::create_relay(
+                                &peer_for_relay,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key_for_relay,
+                                conn_type,
+                                my_addr.is_ipv4(),
+                                relay_head_start_opt,
+                            )
+                            .await?;
+                            let mut lch = lch_for_relay.write().unwrap();
+                            lch.stages.relay = connect_stages::ms(relay_started);
+                            lch.stages.relay_head_start_hit = hit;
+                            ResultType::<Stream>::Ok(conn)
+                        };
                         connect_futures.push(
                             async move {
                                 let conn = fut.await?;
@@ -1243,6 +1271,8 @@ impl Client {
                                     &token,
                                     conn_type,
                                     &interface.get_switch_code(),
+                                    None,
+                                    Some(interface.get_lch().clone()),
                                 )
                                 .await
                                 .map_err(|relay_e| {
@@ -1405,6 +1435,7 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                relay_head_start,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1434,6 +1465,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        mut relay_head_start: Option<connect_stages::RelayHeadStart>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1578,6 +1610,8 @@ impl Client {
                     token,
                     conn_type,
                     &switch_code,
+                    relay_head_start.take(),
+                    Some(interface.get_lch().clone()),
                 )
                 .await;
                 if let Err(e) = conn {
@@ -1615,6 +1649,8 @@ impl Client {
                     token,
                     conn_type,
                     &interface.get_switch_code(),
+                    relay_head_start.take(),
+                    Some(interface.get_lch().clone()),
                 )
                 .await
                 {
@@ -1813,6 +1849,8 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
+        relay_head_start: Option<connect_stages::RelayHeadStart>,
+        lch_for_stages: Option<Arc<RwLock<LoginConfigHandler>>>,
     ) -> ResultType<Stream> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
@@ -1865,10 +1903,19 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        let relay_started = Instant::now();
+        let (conn, hit) =
+            Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4, relay_head_start)
+                .await?;
+        if let Some(lch) = lch_for_stages {
+            let mut guard = lch.write().unwrap();
+            guard.stages.relay = connect_stages::ms(relay_started);
+            guard.stages.relay_head_start_hit = hit;
+        }
+        Ok(conn)
     }
 
-    /// Create a relay connection to the server.
+    /// Create a relay connection to the server. Returns `(stream, used_head_start)`.
     async fn create_relay(
         peer: &str,
         uuid: String,
@@ -1876,19 +1923,28 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
-    ) -> ResultType<Stream> {
+        mut relay_head_start: Option<connect_stages::RelayHeadStart>,
+    ) -> ResultType<(Stream, bool)> {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = match connect_stages::RELAY_HEAD_START.take(&relay_server).await {
-            Some(conn) => conn,
-            None => connect_tcp(
-                ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-                CONNECT_TIMEOUT,
-            )
-            .await
-            .with_context(|| "Failed to connect to relay server")?,
+        let (mut conn, hit) = match match relay_head_start.as_mut() {
+            Some(hs) => hs
+                .take(&relay_server, Duration::from_millis(CONNECT_TIMEOUT))
+                .await,
+            None => None,
+        } {
+            Some(conn) => (conn, true),
+            None => (
+                connect_tcp(
+                    ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+                    CONNECT_TIMEOUT,
+                )
+                .await
+                .with_context(|| "Failed to connect to relay server")?,
+                false,
+            ),
         };
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
@@ -1899,7 +1955,7 @@ impl Client {
             ..Default::default()
         });
         conn.send(&msg_out).await?;
-        Ok(conn)
+        Ok((conn, hit))
     }
 
     #[inline]
@@ -2169,6 +2225,50 @@ impl ClientClipboardHandler {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub use audio_playback::SessionAudioGain;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct SessionAudioGain {
+    gain_bits: std::sync::atomic::AtomicU32,
+    muted: std::sync::atomic::AtomicBool,
+    focus_muted: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl SessionAudioGain {
+    pub fn set_volume_pct(&self, pct: u32) {
+        let clamped = (pct.min(100) as f32) / 100.0;
+        self.gain_bits
+            .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted
+            .store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_focus_muted(&self, muted: bool) {
+        self.focus_muted
+            .store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn effective_gain(&self) -> f32 {
+        if self.muted.load(std::sync::atomic::Ordering::Relaxed)
+            || self.focus_muted.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return 0.0;
+        }
+        let bits = self.gain_bits.load(std::sync::atomic::Ordering::Relaxed);
+        if bits == 0 {
+            1.0
+        } else {
+            f32::from_bits(bits).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// Audio handler for the [`Client`].
 #[derive(Default)]
 pub struct AudioHandler {
@@ -2182,11 +2282,18 @@ pub struct AudioHandler {
     sample_rate: (u32, u32),
     #[cfg(not(target_os = "linux"))]
     audio_stream: Option<Box<dyn StreamTrait>>,
+    #[cfg(not(target_os = "linux"))]
+    output_device_name: Option<String>,
+    #[cfg(not(target_os = "linux"))]
+    last_device_check: Option<Instant>,
+    #[cfg(not(target_os = "linux"))]
+    last_audio_format: Option<AudioFormat>,
     channels: u16,
     #[cfg(not(target_os = "linux"))]
     device_channel: u16,
     #[cfg(not(target_os = "linux"))]
     playback_status: Arc<audio_playback::AudioPlaybackStatus>,
+    audio_gain: Arc<SessionAudioGain>,
     #[cfg(target_os = "windows")]
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
 }
@@ -2245,6 +2352,7 @@ struct AudioBuffer(
     usize,
     [usize; 30],
     Arc<std::sync::atomic::AtomicUsize>,
+    Option<Instant>,
 );
 
 #[cfg(not(target_os = "linux"))]
@@ -2257,6 +2365,7 @@ impl Default for AudioBuffer {
             48000 * 2,
             [0; 30],
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            None,
         )
     }
 }
@@ -2274,26 +2383,24 @@ impl AudioBuffer {
     }
 
     fn try_shrink(&mut self, having: usize) {
-        extern crate chrono;
-        use chrono::prelude::*;
-
         let mut i = (having * 10) / self.1;
         if i > 29 {
             i = 29;
         }
         self.2[i] += 1;
 
-        #[allow(non_upper_case_globals)]
-        static mut tms: i64 = 0;
-        let dt = Local::now().timestamp_millis();
-        unsafe {
-            if tms == 0 {
-                tms = dt;
-                return;
-            } else if dt < tms + 12000 {
+        let now = Instant::now();
+        match self.4 {
+            None => {
+                self.4 = Some(now);
                 return;
             }
-            tms = dt;
+            Some(last) if now.duration_since(last) < Duration::from_secs(12) => {
+                return;
+            }
+            Some(_) => {
+                self.4 = Some(now);
+            }
         }
 
         // the safer water mark to drop
@@ -2410,10 +2517,14 @@ impl AudioHandler {
         let device = AUDIO_HOST
             .default_output_device()
             .with_context(|| "Failed to get default output device")?;
+        let device_name = device.name().ok();
         log::info!(
             "Using default output device: \"{}\"",
-            device.name().unwrap_or("".to_owned())
+            device_name.as_deref().unwrap_or("")
         );
+        self.output_device_name = device_name;
+        self.last_device_check = Some(Instant::now());
+        self.last_audio_format = Some(format0.clone());
         let config = device.default_output_config().map_err(|e| anyhow!(e))?;
         let sample_format = config.sample_format();
         log::info!("Default output format: {:?}", config);
@@ -2487,7 +2598,13 @@ impl AudioHandler {
                     && u32::from(self.channels) == f.channels;
                 let buffer = vec![0.; f.sample_rate as usize * f.channels as usize];
                 #[cfg(not(target_os = "linux"))]
+                let keep_gain = self.audio_gain.clone();
+                #[cfg(not(target_os = "linux"))]
                 let mut previous = std::mem::take(self);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.audio_gain = keep_gain;
+                }
                 #[cfg(target_os = "windows")]
                 self.prepare_playback(&f);
                 self.audio_decoder = Some((d, buffer));
@@ -2534,6 +2651,25 @@ impl AudioHandler {
     pub fn handle_frame(&mut self, frame: AudioFrame) {
         #[cfg(not(target_os = "linux"))]
         self.playback_status.report_errors();
+        #[cfg(not(target_os = "linux"))]
+        if self
+            .last_device_check
+            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(false)
+        {
+            self.last_device_check = Some(Instant::now());
+            let current_name = AUDIO_HOST.default_output_device().and_then(|d| d.name().ok());
+            if current_name.is_some() && current_name != self.output_device_name {
+                if let Some(fmt) = self.last_audio_format.clone() {
+                    log::info!(
+                        "Default audio output device changed: {:?} -> {:?}, rebuilding stream",
+                        self.output_device_name,
+                        current_name
+                    );
+                    self.handle_format(fmt);
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         if self.audio_stream.is_none()
             || !self
@@ -2613,7 +2749,8 @@ impl AudioHandler {
             },
             audio_buffer,
             discontinuity_generation,
-        )?;
+        )?
+        .with_gain(self.audio_gain.clone());
         let playback_status = playback_writer.status.clone();
         let timeout = None;
         let stream = device.build_output_stream(
@@ -2875,6 +3012,7 @@ pub fn quality_preset(mode: &str) -> Option<(i32, i32)> {
 pub struct LoginConfigHandler {
     id: String,
     pub stages: ConnectStages,
+    pub audio_gain: Arc<SessionAudioGain>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3650,6 +3788,23 @@ impl LoginConfigHandler {
             let mut msg_out = Message::new();
             msg_out.set_misc(misc);
             res = Some(msg_out);
+        } else if value == "custom" {
+            let config = self.load_config();
+            let quality = config.custom_image_quality.first().copied().unwrap_or(50);
+            let cap_64k = self
+                .options
+                .get("custom-max-bitrate")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|kbps| ((kbps.saturating_add(63)) / 64).min(2047) as i32)
+                .unwrap_or(0);
+            let mut misc = Misc::new();
+            misc.set_option(OptionMessage {
+                custom_image_quality: (cap_64k << 20) | ((quality & 0xFFF) << 8) | 5,
+                ..Default::default()
+            });
+            let mut msg_out = Message::new();
+            msg_out.set_misc(misc);
+            res = Some(msg_out);
         } else if let Some(q) = self.get_image_quality_enum(&value, false) {
             let mut misc = Misc::new();
             misc.set_option(OptionMessage {
@@ -4270,10 +4425,13 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 
 /// Start an audio thread
 /// Return a audio [`MediaSender`]
-pub fn start_audio_thread() -> MediaSender {
+pub fn start_audio_thread(audio_gain: Arc<SessionAudioGain>) -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
-        let mut audio_handler = AudioHandler::default();
+        let mut audio_handler = AudioHandler {
+            audio_gain,
+            ..Default::default()
+        };
         loop {
             #[cfg(target_os = "windows")]
             let received = audio_handler.receive_audio(&audio_receiver);

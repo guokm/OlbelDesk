@@ -88,6 +88,8 @@ pub struct Remote<T: InvokeUiSession> {
     /// Uploads that stay open but send nothing until they are resumed.
     paused_uploads: HashSet<i32>,
     timer: crate::RustDeskInterval,
+    last_upload_at: Option<Instant>,
+    upload_rate_limit_cache: (Instant, u64),
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
     is_connected: bool,
@@ -140,9 +142,10 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        let audio_gain = handler.lc.read().unwrap().audio_gain.clone();
         Self {
             handler,
-            audio_sender: crate::client::start_audio_thread(),
+            audio_sender: crate::client::start_audio_thread(audio_gain),
             receiver,
             sender,
             read_jobs: Vec::new(),
@@ -151,6 +154,11 @@ impl<T: InvokeUiSession> Remote<T> {
             skipped_files: Default::default(),
             paused_uploads: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
+            last_upload_at: None,
+            upload_rate_limit_cache: (
+                Instant::now() - Duration::from_secs(1),
+                0,
+            ),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -263,15 +271,6 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.connect_ms = self
                     .connect_started_at
                     .map(|t| t.elapsed().as_millis() as u64);
-                {
-                    // What the round spent beyond the steps it timed itself went to the relay,
-                    // including the key exchange with the peer.
-                    let stages = &mut self.handler.lc.write().unwrap().stages;
-                    if let (Some(total), Some(peer)) = (self.connect_ms, stages.peer) {
-                        let known = stages.dns.unwrap_or(0) + stages.signal.unwrap_or(0) + peer;
-                        stages.relay = Some((total as u32).saturating_sub(known));
-                    }
-                }
                 self.transport_label = Some(format!(
                     "{} ({})",
                     stream_type,
@@ -412,13 +411,51 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
-                            if !self.read_jobs.is_empty() {
-                                self.skip_unreadable_upload_files().await;
-                                if let Err(err) = self.read_uploads(&mut peer).await {
-                                    self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
+                            // Prioritize interactive input over bulk file upload chunks.
+                            let mut ui_closed = false;
+                            while let Ok(d) = self.receiver.try_recv() {
+                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                    ui_closed = true;
                                     break;
                                 }
-                                self.update_jobs_status();
+                            }
+                            if ui_closed {
+                                break;
+                            }
+                            if !self.read_jobs.is_empty() {
+                                self.skip_unreadable_upload_files().await;
+                                let limit_kbps = if self.upload_rate_limit_cache.0.elapsed()
+                                    >= Duration::from_millis(500)
+                                {
+                                    let parsed =
+                                        LocalConfig::get_option("olbel-transfer-rate-limit-kbps")
+                                            .trim()
+                                            .parse::<u64>()
+                                            .unwrap_or(0);
+                                    self.upload_rate_limit_cache = (Instant::now(), parsed);
+                                    parsed
+                                } else {
+                                    self.upload_rate_limit_cache.1
+                                };
+                                let allow_upload = if limit_kbps == 0 {
+                                    true
+                                } else {
+                                    // Each handle_read_jobs call sends at most ~1 block (64 KiB).
+                                    let min_interval = Duration::from_millis((64_000 / limit_kbps).max(1));
+                                    self.last_upload_at
+                                        .map(|t| t.elapsed() >= min_interval)
+                                        .unwrap_or(true)
+                                };
+                                if allow_upload {
+                                    if limit_kbps > 0 {
+                                        self.last_upload_at = Some(Instant::now());
+                                    }
+                                    if let Err(err) = self.read_uploads(&mut peer).await {
+                                        self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
+                                        break;
+                                    }
+                                    self.update_jobs_status();
+                                }
                             } else {
                                 self.timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                             }
@@ -475,12 +512,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
-                                // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                                let frames = std::mem::take(&mut *v.frame_count.write().unwrap());
+                                (*k, (frames as f64 * 1000.0 / elapsed.max(1) as f64).round() as i32)
                             }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -980,6 +1014,13 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
+                if self.is_connected && (matches!(&msg.union, Some(message::Union::KeyEvent(k)) if k.down || k.press)
+                    || matches!(&msg.union, Some(message::Union::MouseEvent(m)) if m.mask & 7 == 1))
+                {
+                    for video in self.video_threads.values_mut() {
+                        video.fps_control.input_since.get_or_insert_with(Instant::now);
+                    }
+                }
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -1656,7 +1697,14 @@ impl<T: InvokeUiSession> Remote<T> {
     fn stages_json(&self) -> String {
         let s = self.handler.lc.read().unwrap().stages;
         serde_json::json!({
-            "dns": s.dns, "signal": s.signal, "peer": s.peer, "relay": s.relay, "login": s.login,
+            "dns": s.dns,
+            "signal": s.signal,
+            "peer": s.peer,
+            "relay": s.relay,
+            "relay_head_start_hit": s.relay_head_start_hit,
+            "login": s.login,
+            "total": self.connect_ms,
+            "parallel": true,
         })
         .to_string()
     }
@@ -1832,6 +1880,19 @@ impl<T: InvokeUiSession> Remote<T> {
         real_fps_map: HashMap<usize, i32>,
         peer: &mut Stream,
     ) {
+        // Recover even in custom FPS mode and with an empty queue: waiting for
+        // a lost keyframe otherwise discards every subsequent delta forever.
+        let now = Instant::now();
+        for (display, v) in &mut self.video_threads {
+            let waiting = v.awaiting_keyframe.load(Ordering::Acquire)
+                || *v.discard_queue.read().unwrap();
+            let decoded = real_fps_map.get(display).copied().unwrap_or_default() > 0;
+            if v.fps_control.needs_refresh(now, waiting, decoded) {
+                v.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+                log::info!("Requesting video recovery for display {display}, waiting={waiting}");
+                self.handler.refresh_video(*display as _);
+            }
+        }
         self.video_threads.iter_mut().for_each(|(k, v)| {
             let real_fps = real_fps_map.get(k).cloned().unwrap_or_default();
             if real_fps == 0 {
@@ -1840,6 +1901,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 v.fps_control.inactive_counter = 0;
             }
         });
+        // Do not silently override an explicit user-configured custom mode FPS cap.
+        let image_quality = self.handler.lc.read().unwrap().image_quality.clone();
+        if image_quality == "custom" {
+            return;
+        }
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
         let mut custom_fps = custom_fps.unwrap_or(30);
@@ -2074,7 +2140,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let need_gop_reset = {
                             let video_queue =
                                 thread.video_queue.read().unwrap_or_else(|e| e.into_inner());
-                            if video_queue.len() >= 12 {
+                            if video_queue.len() >= 6 {
                                 let mut drained = 1u64; // including incoming delta frame
                                 while video_queue.pop().is_some() {
                                     drained += 1;
@@ -2144,6 +2210,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
+                        if !self.is_connected {
+                            // Measure login before initial clipboard wait so it reflects auth + PeerInfo.
+                            let elapsed = self.connect_started_at.map(|t| t.elapsed().as_millis());
+                            let login = elapsed
+                                .zip(self.connect_ms)
+                                .map(|(all, connect)| (all as u32).saturating_sub(connect as u32));
+                            self.handler.lc.write().unwrap().stages.login = login;
+                            log::info!("Connected, steps in ms: {}", self.stages_json());
+                        }
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -2208,14 +2283,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.load_last_jobs();
                         }
 
-                        if !self.is_connected {
-                            let elapsed = self.connect_started_at.map(|t| t.elapsed().as_millis());
-                            let login = elapsed
-                                .zip(self.connect_ms)
-                                .map(|(all, connect)| (all as u32).saturating_sub(connect as u32));
-                            self.handler.lc.write().unwrap().stages.login = login;
-                            log::info!("Connected, steps in ms: {}", self.stages_json());
-                        }
                         self.is_connected = true;
                     }
                     _ => {}
@@ -3008,7 +3075,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     crate::flutter_mcp::store_screenshot(response);
                 }
                 Some(message::Union::ScreenshotResponse(response)) => {
-                    crate::client::screenshot::set_screenshot(response.data);
+                    crate::client::screenshot::set_screenshot_for(&response.sid, response.data);
                     self.handler
                         .handle_screenshot_resp(response.sid, response.msg);
                 }
@@ -3310,6 +3377,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.initial_clipboard_pending = false;
                 }
                 let mut out_msgs = vec![];
+                let clip = crate::clipboard_file::fit_request_to_peer(
+                    clip,
+                    &self.handler.peer_platform(),
+                );
 
                 #[cfg(target_os = "macos")]
                 if clipboard::platform::unix::macos::should_handle_msg(&clip) {
@@ -3338,7 +3409,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
 
                 for msg in out_msgs.into_iter() {
-                    allow_err!(_peer.send(&msg).await);
+                    // Up to a megabyte of a file. The picture has to go on meanwhile.
+                    allow_err!(_peer.queue(&msg).await);
                 }
             }
         }
@@ -3761,6 +3833,29 @@ struct FpsControl {
     idle_counter: usize,
     inactive_counter: usize,
     healthy_ticks: usize,
+    input_since: Option<Instant>,
+    recovery_attempts: u8,
+}
+
+impl FpsControl {
+    fn needs_refresh(&mut self, now: Instant, waiting: bool, decoded: bool) -> bool {
+        if decoded {
+            self.input_since = None;
+            self.recovery_attempts = 0;
+        }
+        let stalled = self.input_since.is_some_and(|t| now.duration_since(t).as_secs() >= 2);
+        if !waiting && !stalled {
+            return false;
+        }
+        let cooldown = 3u64 << self.recovery_attempts.min(2);
+        if self.last_refresh_instant.is_some_and(|t| now.duration_since(t).as_secs() < cooldown) {
+            return false;
+        }
+        self.last_refresh_instant = Some(now);
+        self.input_since = None;
+        self.recovery_attempts = self.recovery_attempts.saturating_add(1);
+        true
+    }
 }
 
 struct VideoThread {
@@ -3856,6 +3951,32 @@ mod tests {
         let [key, _] = input(true);
         assert!(remote.handle_msg_from_ui(Data::Message(key), &mut peer).await);
         assert!(arrives(&mut far).await);
+    }
+
+    #[test]
+    fn missing_keyframe_retries_after_cooldown_without_more_packets() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut ctl = FpsControl { last_refresh_instant: Some(start), ..Default::default() };
+        assert!(!ctl.needs_refresh(at(2), true, false));
+        assert!(ctl.needs_refresh(at(3), true, false));
+        assert!(!ctl.needs_refresh(at(4), true, false));
+        assert!(ctl.needs_refresh(at(9), true, false));
+        assert!(!ctl.needs_refresh(at(10), false, true));
+        assert!(!ctl.needs_refresh(at(90), false, false));
+    }
+
+    #[test]
+    fn static_desktop_does_not_poll_and_video_progress_cancels_probe() {
+        let start = Instant::now();
+        let mut ctl = FpsControl::default();
+        assert!(!ctl.needs_refresh(start, false, false));
+        ctl.input_since = Some(start);
+        assert!(!ctl.needs_refresh(start + Duration::from_secs(1), false, true));
+        assert!(!ctl.needs_refresh(start + Duration::from_secs(4), false, false));
+        ctl.input_since = Some(start + Duration::from_secs(5));
+        assert!(ctl.needs_refresh(start + Duration::from_secs(7), false, false));
+        assert!(!ctl.needs_refresh(start + Duration::from_secs(60), false, false));
     }
 
     #[test]

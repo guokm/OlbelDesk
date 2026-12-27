@@ -69,5 +69,7 @@ flutter/*.sh
 
 # Server address and key, never committed
 /brand.local.env
+# Promotions packed into the app, see docs/advertising.md
+/brand.local.ads.json
 # Private key for signing update documents
 /update-key*.txt

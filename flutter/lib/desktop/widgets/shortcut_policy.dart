@@ -34,19 +34,26 @@ enum ShortcutPolicy {
       };
 }
 
+String effectiveMacInputSource(String requested,
+    {required bool canMonitor, required bool canControl}) {
+  return canMonitor && canControl ? requested : _noGrab;
+}
+
 /// Puts the policy into effect for the window of [ffi]. Only grabbing takes shortcuts away from the
 /// system, and it ends whenever the pointer or the focus leaves the remote picture.
 Future<void> applyShortcutPolicy(FFI ffi) async {
-  final current = stateGlobal.getInputSource();
-  final wanted = ShortcutPolicy.load(current)
+  final current = stateGlobal.getInputSource(force: true);
+  var wanted = ShortcutPolicy.load(current)
       .inputSource(fullscreen: stateGlobal.fullscreen.value);
-  if (wanted == current) return;
-  if (isMacOS &&
-      wanted == _grab &&
-      !bind.mainIsCanInputMonitoring(prompt: false)) {
-    showToast('远程优先需要「输入监控」权限，请在权限检测里开启');
-    return;
+  if (isMacOS && wanted == _grab) {
+    wanted = effectiveMacInputSource(wanted,
+        canMonitor: bind.mainIsCanInputMonitoring(prompt: false),
+        canControl: bind.mainIsProcessTrusted(prompt: false));
+    if (wanted == _noGrab) {
+      showToast('已使用窗口键盘输入，点击远程画面即可打字。系统快捷键保留在本机');
+    }
   }
+  if (wanted == current) return;
   await stateGlobal.setInputSource(ffi.sessionId, wanted);
   // Release native input; see the macOS trade-offs in RemotePage.
   if (isMacOS) ffi.inputModel.enterOrLeave(false);

@@ -64,6 +64,9 @@ pub fn set_relative_mouse_mode_state(active: bool) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static IS_RDEV_ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(feature = "flutter", target_os = "macos"))]
+static MAC_GRAB_FAILED: AtomicBool = AtomicBool::new(false);
+
 lazy_static::lazy_static! {
     static ref TO_RELEASE: Arc<Mutex<HashMap<Key, Event>>> = Arc::new(Mutex::new(HashMap::new()));
     static ref MODIFIERS_STATE: Mutex<HashMap<Key, bool>> = {
@@ -781,6 +784,11 @@ fn start_grab_loop() {
         #[cfg(target_os = "windows")]
         rdev::set_event_popup(false);
         if let Err(error) = rdev::grab(func) {
+            #[cfg(all(feature = "flutter", target_os = "macos"))]
+            {
+                MAC_GRAB_FAILED.store(true, Ordering::SeqCst);
+                IS_RDEV_ENABLED.store(false, Ordering::SeqCst);
+            }
             log::error!("rdev Error: {:?}", error)
         }
     });
@@ -1714,6 +1722,15 @@ pub mod input_source {
 
     pub const CONFIG_INPUT_SOURCE_DEFAULT: &str = CONFIG_INPUT_SOURCE_1;
 
+    // A listening permission alone does not guarantee an active event tap.
+    // Keep the user's preference, but never suppress Flutter when native grab is unavailable.
+    #[cfg(target_os = "macos")]
+    fn can_grab() -> bool {
+        !super::MAC_GRAB_FAILED.load(super::Ordering::SeqCst)
+            && crate::platform::macos::is_can_input_monitoring(false)
+            && crate::platform::macos::is_process_trusted(false)
+    }
+
     pub fn init_input_source() {
         #[cfg(target_os = "linux")]
         if !crate::platform::linux::is_x11() {
@@ -1722,12 +1739,12 @@ pub mod input_source {
             return;
         }
         #[cfg(target_os = "macos")]
-        if !crate::platform::macos::is_can_input_monitoring(false) {
-            log::warn!("init_input_source: Input Monitoring not granted; using Input source 2 for this run only");
+        if !can_grab() {
+            log::warn!("init_input_source: native grab unavailable; using Input source 2 for this run only");
             super::IS_RDEV_ENABLED.store(false, super::Ordering::SeqCst);
             return;
         }
-        let cur_input_source = get_cur_session_input_source();
+        let cur_input_source = configured_input_source();
         if cur_input_source == CONFIG_INPUT_SOURCE_1 {
             super::IS_RDEV_ENABLED.store(true, super::Ordering::SeqCst);
         }
@@ -1741,8 +1758,8 @@ pub mod input_source {
         }
         if input_source == CONFIG_INPUT_SOURCE_1 {
             #[cfg(target_os = "macos")]
-            if !crate::platform::macos::is_can_input_monitoring(false) {
-                log::error!("change_input_source, is_can_input_monitoring() false");
+            if !can_grab() {
+                log::error!("change_input_source: native grab unavailable");
                 return;
             }
             // It is ok to start grab loop multiple times.
@@ -1759,6 +1776,16 @@ pub mod input_source {
 
     #[inline]
     pub fn get_cur_session_input_source() -> String {
+        #[cfg(target_os = "macos")]
+        if !super::IS_RDEV_ENABLED.load(super::Ordering::SeqCst)
+            || super::MAC_GRAB_FAILED.load(super::Ordering::SeqCst)
+        {
+            return CONFIG_INPUT_SOURCE_2.to_string();
+        }
+        configured_input_source()
+    }
+
+    fn configured_input_source() -> String {
         #[cfg(target_os = "linux")]
         if !crate::platform::linux::is_x11() {
             return CONFIG_INPUT_SOURCE_2.to_string();

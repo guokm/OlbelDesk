@@ -4,9 +4,11 @@ import 'package:flutter_hbb/models/ad_model.dart';
 import 'package:flutter_hbb/services/ad_service.dart';
 
 /// Fills the free space between the navigation and the status at the bottom of the sidebar, and
-/// shows a promotion there only if the space is large enough for it.
+/// shows a promotion there: a card, a single line in small windows, nothing when even that does
+/// not fit.
 class AdSidebar extends StatelessWidget {
-  static const minHeight = 156.0;
+  static const minHeight = 52.0;
+  static const cardMinHeight = 156.0;
   static const imageMinHeight = 246.0;
 
   final AdService? service;
@@ -21,11 +23,56 @@ class AdSidebar extends StatelessWidget {
           child: AdSlot(
             service: service,
             placement: AdPlacement.sidebar,
-            builder: (context, service, ad) => _card(
-                context, service, ad, space.maxHeight >= imageMinHeight),
+            builder: (context, service, ad) => space.maxHeight < cardMinHeight
+                ? _line(context, service, ad)
+                : _card(
+                    context, service, ad, space.maxHeight >= imageMinHeight),
           ),
         );
       });
+
+  Widget _line(BuildContext context, AdService service, Ad ad) {
+    final c = AdColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Material(
+        color: c.background,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: c.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => service.open(ad),
+          child: SizedBox(
+            height: 34,
+            child: Row(children: [
+              const SizedBox(width: 5),
+              const AdBadge(),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Tooltip(
+                  message: ad.description.isEmpty
+                      ? ad.title
+                      : '${ad.title}\n${ad.description}',
+                  child: Text(ad.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: c.text)),
+                ),
+              ),
+              SizedBox(
+                  width: 20,
+                  child: AdCloseButton(onPressed: () => service.dismiss(ad))),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _card(
       BuildContext context, AdService service, Ad ad, bool withImage) {

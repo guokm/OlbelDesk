@@ -25,7 +25,9 @@ fi
 codesign --force --deep --sign "$identity" "$app"
 codesign --force --sign "$identity" --entitlements flutter/macos/Runner/Release.entitlements "$app"
 codesign --verify --deep --strict "$app"
-version=$("$app/Contents/MacOS/OlbelDesk" --version | tail -1)
+# Our own release number, so that packages never replace each other.
+version=$(sed -n 's/^pub const RELEASE: &str = "\(.*\)";$/\1/p' src/brand.rs)
+[ -n "$version" ]
 dmg="OlbelDesk-$version-arm64.dmg"
 rm -f "$dmg"
 create-dmg --volname "olbel Desk" --icon OlbelDesk.app 200 190 --hide-extension OlbelDesk.app \

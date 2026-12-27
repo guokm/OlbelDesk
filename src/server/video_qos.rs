@@ -301,6 +301,8 @@ pub struct VideoQoS {
     congestion_ceiling_ratio: Option<(f32, Instant)>,
     max_bitrate_cap_kbps: u32,
     abr_config: bool,
+    manual_custom_quality: bool,
+    office_quality_floor: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
     test_now: Option<Instant>,
@@ -320,6 +322,8 @@ impl Default for VideoQoS {
             congestion_ceiling_ratio: None,
             max_bitrate_cap_kbps: 0,
             abr_config: true,
+            manual_custom_quality: false,
+            office_quality_floor: false,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
@@ -473,6 +477,8 @@ impl VideoQoS {
     }
 
     pub fn user_image_quality(&mut self, id: i32, image_quality: i32) {
+        let is_manual_custom = image_quality > 0 && (image_quality & 0xFF) == 5;
+        let is_office_preset = image_quality > 0 && (image_quality & 0xFF) == 2 && ((image_quality >> 8) & 0xFFF) == 60;
         let convert_quality = |q: i32| -> Quality {
             if q == ImageQuality::Balanced.value() {
                 Quality::Balanced
@@ -493,6 +499,8 @@ impl VideoQoS {
         } else {
             self.max_bitrate_cap_kbps = 0;
         }
+        self.manual_custom_quality = is_manual_custom;
+        self.office_quality_floor = is_office_preset;
 
         let quality = Some((hbb_common::get_time(), convert_quality(image_quality)));
         if let Some(user) = self.users.get_mut(&id) {
@@ -760,7 +768,16 @@ impl VideoQoS {
                 }
                 min.max(BR_MIN_HIGH_RESOLUTION)
             }
-            Quality::Low | Quality::Custom(_) => BR_MIN_HIGH_RESOLUTION,
+            Quality::Low => BR_MIN_HIGH_RESOLUTION,
+            Quality::Custom(_) => {
+                if self.manual_custom_quality {
+                    self.latest_quality().ratio()
+                } else if self.office_quality_floor {
+                    0.35
+                } else {
+                    BR_MIN_HIGH_RESOLUTION
+                }
+            }
         }
     }
 
@@ -777,7 +794,7 @@ impl VideoQoS {
 
     // Adjust quality ratio based on network delay and screen changes
     fn adjust_ratio(&mut self, dynamic_screen: bool) {
-        if !self.in_vbr_state() {
+        if !self.in_vbr_state() || self.manual_custom_quality {
             return;
         }
         // Get maximum delay from all users
@@ -1059,6 +1076,29 @@ mod tests {
         qos.test_now = Some(base + Duration::from_secs(3));
         qos.adjust_ratio(true);
         assert!((qos.ratio - 1.0).abs() < 1e-4, "must hold down inside 9s window");
+    }
+
+    #[test]
+    fn manual_custom_quality_is_not_overridden_by_abr() {
+        let mut qos = VideoQoS::default();
+        qos.users.insert(1, UserData::default());
+        // Wire format for manual custom: (50 << 8) | 5 => ratio = 1.0
+        qos.user_image_quality(1, (50 << 8) | 5);
+        let initial = qos.ratio;
+        for _ in 0..5 {
+            qos.user_network_delay(1, 500);
+        }
+        qos.adjust_ratio(true);
+        assert!((qos.ratio - initial).abs() < 1e-4, "manual custom ratio must stay fixed");
+    }
+
+    #[test]
+    fn office_preset_keeps_readable_bitrate_floor() {
+        let mut qos = VideoQoS::default();
+        qos.users.insert(1, UserData::default());
+        // Wire format for office preset: (60 << 8) | 2
+        qos.user_image_quality(1, (60 << 8) | 2);
+        assert!(qos.min_ratio() >= 0.35);
     }
 
     mod adaptation;

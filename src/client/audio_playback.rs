@@ -1,9 +1,49 @@
 use hbb_common::{log, log_throttle::LogThrottle, thiserror};
 use ringbuf::{ring_buffer::RbBase, Rb};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    TryLockError,
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    Arc, TryLockError,
 };
+
+/// Lock-free per-session playback gain and mute state (never modifies OS master volume).
+pub struct SessionAudioGain {
+    gain_bits: AtomicU32,
+    muted: AtomicBool,
+    focus_muted: AtomicBool,
+}
+
+impl Default for SessionAudioGain {
+    fn default() -> Self {
+        Self {
+            gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            muted: AtomicBool::new(false),
+            focus_muted: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SessionAudioGain {
+    pub fn set_volume_pct(&self, pct: u32) {
+        let clamped = (pct.min(100) as f32) / 100.0;
+        self.gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_focus_muted(&self, muted: bool) {
+        self.focus_muted.store(muted, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn effective_gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) || self.focus_muted.load(Ordering::Relaxed) {
+            return 0.0;
+        }
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+}
 
 pub(super) const UNDERRUN_DECLICK_MS: usize = 5;
 pub(super) const AUDIO_PLAYBACK_LOG_INTERVAL: std::time::Duration =
@@ -77,6 +117,7 @@ pub(super) struct AudioPlaybackWriter {
     buffered_input: Vec<f32>,
     recovery: AudioPlaybackRecovery,
     pub(super) status: std::sync::Arc<AudioPlaybackStatus>,
+    gain: Option<Arc<SessionAudioGain>>,
     buffer_failed: bool,
 }
 
@@ -96,8 +137,14 @@ impl AudioPlaybackWriter {
             buffered_input: vec![0.0; buffer_capacity],
             recovery,
             status: Default::default(),
+            gain: None,
             buffer_failed: false,
         })
+    }
+
+    pub(super) fn with_gain(mut self, gain: Arc<SessionAudioGain>) -> Self {
+        self.gain = Some(gain);
+        self
     }
 
     fn read_buffer(&mut self, requested_samples: usize) -> usize {
@@ -141,6 +188,7 @@ impl AudioPlaybackWriter {
         let channel_count = self.recovery.channels;
         let available_samples = self.read_buffer(requested_samples);
         let available_frames = available_samples / channel_count;
+        let gain = self.gain.as_ref().map_or(1.0, |g| g.effective_gain());
         for (frame_index, output_frame) in output.chunks_mut(channel_count).enumerate() {
             let input = if frame_index < available_frames {
                 let start = frame_index * channel_count;
@@ -151,7 +199,7 @@ impl AudioPlaybackWriter {
             match self.recovery.process_frame(input) {
                 Ok(recovered) => {
                     for (output, sample) in output_frame.iter_mut().zip(recovered) {
-                        *output = T::from_sample(*sample);
+                        *output = T::from_sample(*sample * gain);
                     }
                 }
                 Err(error) => {

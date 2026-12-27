@@ -645,7 +645,16 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn set_option(&self, k: String, mut v: String) {
         let mut lc = self.lc.write().unwrap();
-        if k.eq("remote_dir") {
+        if k == "audio-focus-muted" {
+            lc.audio_gain.set_focus_muted(v == "Y");
+            return;
+        }
+        if k == "audio-volume" {
+            lc.audio_gain
+                .set_volume_pct(v.trim().parse::<u32>().unwrap_or(100));
+        } else if k == "audio-muted" {
+            lc.audio_gain.set_muted(v == "Y");
+        } else if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
         }
         lc.set_option(k, v);

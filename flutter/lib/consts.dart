@@ -22,7 +22,11 @@ const kKeyTranslateMode = 'translate';
 const String kPlatformAdditionsIsWayland = "is_wayland";
 const String kPlatformAdditionsIsInstalled = "is_installed";
 const String kPlatformAdditionsIddImpl = "idd_impl";
+/// The main window's size until it is resized. Keep in step with MainFlutterWindow.swift.
+const Size kMainWindowDefaultSize = Size(1200, 760);
+const String kOptionMainWindowEnlarged = 'main-window-enlarged';
 const String kOptionAutoPrivacyNotice = 'auto-privacy-notice';
+const String kOptionLockAfterRemote = 'lock-after-remote';
 const String kOptionPrivacyNoticeText = 'privacy-notice-text';
 
 /// 'N': the user does not want promotions. Local, never sent anywhere.
@@ -77,6 +81,9 @@ const String kWindowBumpMouse = "bump_mouse";
 
 const String kWindowEventNewRemoteDesktop = "new_remote_desktop";
 const String kWindowEventNewFileTransfer = "new_file_transfer";
+const String kWindowEventFtGetJobs = "ft_get_jobs";
+const String kWindowEventFtJobAction = "ft_job_action";
+const String kWindowEventFtRepeat = "ft_repeat";
 const String kWindowEventNewViewCamera = "new_view_camera";
 const String kWindowEventNewPortForward = "new_port_forward";
 const String kWindowEventNewTerminal = "new_terminal";

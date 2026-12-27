@@ -312,6 +312,7 @@ pub fn peer_has_password(id: String) -> bool {
 pub fn forget_password(id: String) {
     let mut c = PeerConfig::load(&id);
     c.password.clear();
+    keep_last_connected(&id, &mut c);
     c.store(&id);
 }
 

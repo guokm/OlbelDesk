@@ -20,15 +20,19 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/pages/transfer_center_page.dart';
 import 'package:flutter_hbb/desktop/widgets/macos_permission_panel.dart';
+import 'package:flutter_hbb/desktop/widgets/quick_connect_dialog.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/mcp/mcp_manager.dart';
+import 'package:flutter_hbb/models/connection_history.dart';
 import 'package:flutter_hbb/models/device_book.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/models/session_recovery.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -94,19 +98,171 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final dividerColor = isDark ? const Color(0xFF2B313D) : MyTheme.line;
-    return _buildBlock(
-      child: ChangeNotifierProvider.value(
-        value: gFFI.serverModel,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildSidebar(context, isDark, dividerColor),
-            VerticalDivider(width: 1, thickness: 1, color: dividerColor),
-            Expanded(
-              child: Container(
-                color: Theme.of(context).scaffoldBackgroundColor,
-                child: _buildMainContent(context, isDark, dividerColor),
+    return CallbackShortcuts(
+      bindings: {
+        SingleActivator(LogicalKeyboardKey.keyK,
+            meta: isMacOS, control: !isMacOS): _openQuickConnect,
+      },
+      child: _buildBlock(
+        child: ChangeNotifierProvider.value(
+          value: gFFI.serverModel,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildSidebar(context, isDark, dividerColor),
+              VerticalDivider(width: 1, thickness: 1, color: dividerColor),
+              Expanded(
+                child: Container(
+                  color: Theme.of(context).scaffoldBackgroundColor,
+                  child: _buildMainContent(context, isDark, dividerColor),
+                ),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openQuickConnect() {
+    final seen = <String>{};
+    final peers = <Peer>[];
+    for (final list in [
+      gFFI.favoritePeersModel.peers,
+      gFFI.recentPeersModel.peers,
+      gFFI.abModel.allPeers(),
+      gFFI.lanPeersModel.peers,
+    ]) {
+      for (final p in list) {
+        if (seen.add(p.id)) peers.add(p);
+      }
+    }
+    showQuickConnectDialog(context, peers: peers);
+  }
+
+  void _checkRecoverableSessions() {
+    final saved = SessionRecovery.load();
+    if (saved.isEmpty || !mounted) return;
+    showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复上次未正常结束的连接', style: TextStyle(fontSize: 17)),
+        content: SizedBox(
+          width: 400,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('检测到上次未正常结束的远程连接，是否恢复？\n恢复时仍需重新通过正常身份验证。',
+                  style: TextStyle(fontSize: 13)),
+              const SizedBox(height: 10),
+              for (final s in saved.take(8))
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text(
+                    s.alias.isNotEmpty ? '• ${s.alias}（${s.peerId}）' : '• ${s.peerId}',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('忽略'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('恢复'),
+          ),
+        ],
+      ),
+    ).then((restore) async {
+      await SessionRecovery.clearAll();
+      if (restore == true && mounted) {
+        for (final s in saved) {
+          connect(context, s.peerId);
+        }
+      }
+    });
+  }
+
+  void _showConnectionHistoryDialog() {
+    var records = ConnectionHistory.load();
+    var enabled = ConnectionHistory.enabled;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setInner) => AlertDialog(
+          title: const Text('本地连接历史', style: TextStyle(fontSize: 17)),
+          content: SizedBox(
+            width: 540,
+            height: 360,
+            child: Column(
+              children: [
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('记录本地连接历史（不含密码、剪贴板和画面）',
+                      style: TextStyle(fontSize: 12.5)),
+                  value: enabled,
+                  onChanged: (v) async {
+                    await ConnectionHistory.setEnabled(v);
+                    setInner(() => enabled = v);
+                  },
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: records.isEmpty
+                      ? const Center(child: Text('暂无连接历史'))
+                      : ListView.separated(
+                          itemCount: records.length,
+                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final r = records[i];
+                            final label = switch (r.result) {
+                              ConnectionOutcome.connected => '已连接',
+                              ConnectionOutcome.failed => '失败',
+                              ConnectionOutcome.cancelled => '已取消',
+                            };
+                            return ListTile(
+                              dense: true,
+                              title: Text(
+                                  r.alias.isNotEmpty
+                                      ? '${r.alias}（${r.peerId}）'
+                                      : r.peerId),
+                              subtitle: Text(
+                                [
+                                  label,
+                                  '时长 ${r.durationSec}s',
+                                  formatLastConnected(r.startedAtMs ~/ 1000),
+                                  if (r.disconnectReason.isNotEmpty)
+                                    r.disconnectReason,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: records.isEmpty
+                  ? null
+                  : () async {
+                      await ConnectionHistory.clear();
+                      setInner(() => records = []);
+                    },
+              child: const Text('清空历史'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
             ),
           ],
         ),
@@ -318,7 +474,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           dividerColor: dividerColor,
         );
       case _HomeNavSection.fileTransfer:
-        return _buildFileTransferLauncher(context, isDark, dividerColor);
+        return const TransferCenterPage();
       case _HomeNavSection.settings:
       case _HomeNavSection.remoteControl:
         return _buildRemoteControlHome(context, isDark, dividerColor);
@@ -408,6 +564,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               ),
             ),
             const Spacer(),
+            IconButton(
+              tooltip: isMacOS ? '快速连接（⌘K）' : '快速连接（Ctrl+K）',
+              icon: const Icon(Icons.bolt_rounded, size: 19),
+              onPressed: _openQuickConnect,
+            ),
+            IconButton(
+              tooltip: '本地连接历史',
+              icon: const Icon(Icons.history_rounded, size: 19),
+              onPressed: _showConnectionHistoryDialog,
+            ),
             Obx(() => IconButton(
                   tooltip: peerCardUiType.value == PeerUiType.list
                       ? '切换为卡片视图'
@@ -1052,6 +1218,17 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                 ],
               ),
             ),
+            IconButton(
+              tooltip: isMacOS ? '快速连接（⌘K）' : '快速连接（Ctrl+K）',
+              icon: const Icon(Icons.bolt_rounded, size: 19),
+              onPressed: _openQuickConnect,
+            ),
+            if (!isFavorite)
+              IconButton(
+                tooltip: '本地连接历史',
+                icon: const Icon(Icons.history_rounded, size: 19),
+                onPressed: _showConnectionHistoryDialog,
+              ),
             Obx(() => IconButton(
                   tooltip: peerCardUiType.value == PeerUiType.list
                       ? '切换为卡片视图'
@@ -1627,6 +1804,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       });
     }
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !bind.isIncomingOnly()) {
+        _checkRecoverableSessions();
+      }
+    });
   }
 
   _updateWindowSize() {

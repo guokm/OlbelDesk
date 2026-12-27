@@ -60,6 +60,7 @@ class _TabInfo {
 enum SettingsTabKey {
   general,
   safety,
+  screenLock,
   network,
   display,
   account,
@@ -77,6 +78,11 @@ class DesktopSettingPage extends StatefulWidget {
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       SettingsTabKey.safety,
+    if (isMacOS &&
+        !bind.isOutgoingOnly() &&
+        !bind.isDisableSettings() &&
+        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
+      SettingsTabKey.screenLock,
     if (!bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
       SettingsTabKey.network,
@@ -201,6 +207,11 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           settingTabs.add(_TabInfo(tab, 'Security',
               Icons.enhanced_encryption_outlined, Icons.enhanced_encryption));
           break;
+        case SettingsTabKey.screenLock:
+          settingTabs.add(_TabInfo(
+              tab, '被控锁屏', Icons.screen_lock_landscape_outlined,
+              Icons.screen_lock_landscape));
+          break;
         case SettingsTabKey.network:
           settingTabs
               .add(_TabInfo(tab, 'Network', Icons.link_outlined, Icons.link));
@@ -235,6 +246,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           break;
         case SettingsTabKey.safety:
           children.add(const _Safety());
+          break;
+        case SettingsTabKey.screenLock:
+          children.add(const _ScreenLock());
           break;
         case SettingsTabKey.network:
           children.add(const _Network());
@@ -274,6 +288,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
         if (videoConnBlock)
           Container(
             color: Colors.black.withOpacity(0.5),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.all(24),
+            child: const _RemoteBlockHint(),
           )
       ]);
     });
@@ -398,6 +415,36 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
       );
     });
   }
+}
+
+/// Without it the greyed out page looks broken.
+class _RemoteBlockHint extends StatelessWidget {
+  const _RemoteBlockHint();
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Material(
+          color: Theme.of(context).colorScheme.surface,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(Icons.lock_outline_rounded, size: 28),
+              const SizedBox(height: 10),
+              const Text('正在被远程控制，设置已锁定',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              Text(
+                '为防止对方修改安全设置，请先断开远程连接，再在这台电脑上操作。\n'
+                '需要远程修改时，请在本机的“${translate('Security')}”里勾选“${translate('Enable remote configuration modification')}”。',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 13, height: 1.5),
+              ),
+            ]),
+          ),
+        ),
+      );
 }
 
 //#region pages
@@ -1098,7 +1145,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                       MacOSPermissionPanel(showTroubleshooting: true),
                     ],
                   ),
-                if (isMacOS) privacyNotice(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())
                   _Card(title: 'ID', children: [changeId()]),
@@ -1511,78 +1557,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         })));
   }
 
-  late final _noticeController = TextEditingController(
-      text: bind.mainGetOptionSync(key: kOptionPrivacyNoticeText));
-
-  /// What this computer's screens show while someone controls it remotely.
-  Widget privacyNotice(BuildContext context) {
-    final enabled = !locked;
-    return _Card(title: 'Lock this screen during remote control', children: [
-      _OptionCheckBox(context, 'Lock and show the text below when connected',
-          kOptionAutoPrivacyNotice,
-          enabled: enabled),
-      Padding(
-        padding:
-            const EdgeInsets.only(left: _kCheckBoxLeftMargin + 5, right: 4),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            TextField(
-              controller: _noticeController,
-              enabled: enabled,
-              minLines: 2,
-              maxLines: 4,
-              maxLength: 200,
-              decoration: InputDecoration(
-                hintText: translate('privacy-notice-default'),
-                counterText: '',
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-              ),
-            ).workaroundFreezeLinuxMint(),
-            const SizedBox(height: 10),
-            Row(children: [
-              ElevatedButton(
-                onPressed: enabled
-                    ? () async {
-                        await bind.mainSetOption(
-                            key: kOptionPrivacyNoticeText,
-                            value: _noticeController.text.trim());
-                        showToast(translate('Successful'));
-                      }
-                    : null,
-                child: Text(translate('Save')),
-              ),
-              const SizedBox(width: 10),
-              OutlinedButton(
-                onPressed: () => bind.mainSetCommon(
-                    key: 'preview-privacy-notice',
-                    value: _noticeController.text),
-                child: Text(translate('Preview for 3 seconds')),
-              ),
-            ]),
-            const SizedBox(height: 8),
-            Text(
-              translate('privacy-notice-tip'),
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context)
-                      .textTheme
-                      .bodySmall
-                      ?.color
-                      ?.withOpacity(0.6)),
-            ),
-          ],
-        ),
-      ),
-    ]);
-  }
-
-  @override
-  void dispose() {
-    _noticeController.dispose();
-    super.dispose();
-  }
-
   Widget more(BuildContext context) {
     bool enabled = !locked;
     return _Card(title: 'Security', children: [
@@ -1932,6 +1906,177 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             }
           : null,
     ).marginOnly(left: _kCheckBoxLeftMargin);
+  }
+}
+
+/// Why privacy mode, which the lock is made of, is refused on this computer.
+enum ScreenLockBlock { none, viewOnly, privacyModeOff }
+
+/// Mirrors `Connection::is_permission_enabled_locally`.
+ScreenLockBlock screenLockBlock(
+    {required String accessMode, required String enablePrivacyMode}) {
+  if (accessMode == 'full') return ScreenLockBlock.none;
+  if (accessMode == 'view') return ScreenLockBlock.viewOnly;
+  return option2bool(kOptionEnablePrivacyMode, enablePrivacyMode)
+      ? ScreenLockBlock.none
+      : ScreenLockBlock.privacyModeOff;
+}
+
+/// What this computer's screens show while someone controls it remotely.
+class _ScreenLock extends StatefulWidget {
+  const _ScreenLock({Key? key}) : super(key: key);
+
+  @override
+  State<_ScreenLock> createState() => _ScreenLockState();
+}
+
+class _ScreenLockState extends State<_ScreenLock> {
+  bool locked = bind.mainIsInstalled();
+  final scrollController = ScrollController();
+  final _noticeController = TextEditingController(
+      text: bind.mainGetOptionSync(key: kOptionPrivacyNoticeText));
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    _noticeController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      controller: scrollController,
+      child: Column(children: [
+        _lock(locked, 'Unlock Security Settings',
+            () => setState(() => locked = false)),
+        preventMouseKeyBuilder(
+            block: locked,
+            child: Column(
+                children: [privacyNotice(context), _lockAfter(context)])),
+      ]),
+    ).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  Widget _lockAfter(BuildContext context) =>
+      _Card(title: '远程结束后锁屏', children: [
+        _OptionCheckBox(context, '断开远程后，这台电脑回到系统锁屏界面', kOptionLockAfterRemote,
+            enabled: !locked),
+        Padding(
+          padding:
+              const EdgeInsets.only(left: _kCheckBoxLeftMargin + 5, right: 4),
+          child: Text(
+            '对方主动断开时立即锁屏；网络中断时等 60 秒，没有重新连上才锁屏。\n'
+            '注意：锁屏后要输入开机密码才能使用。没有安装系统后台服务时，远程可能无法解锁，需要有人在这台电脑前操作。',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.color
+                    ?.withOpacity(0.6)),
+          ),
+        ),
+      ]);
+
+  Widget _blockedHint(ScreenLockBlock block) {
+    final viewOnly = block == ScreenLockBlock.viewOnly;
+    return Padding(
+      padding: const EdgeInsets.only(left: _kCheckBoxLeftMargin + 5),
+      child: Row(children: [
+        const Icon(Icons.warning_amber_rounded,
+            size: 18, color: Color(0xFFD97706)),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            viewOnly
+                ? '当前访问权限是“${translate('Screen Share')}”，不会锁屏。请到“${translate('Security')}”里改成其他权限。'
+                : '“${translate('Enable privacy mode')}”已关闭，不会锁屏。',
+            style: const TextStyle(fontSize: 13),
+          ),
+        ),
+        const SizedBox(width: 8),
+        OutlinedButton(
+          onPressed: locked
+              ? null
+              : viewOnly
+                  ? () => DesktopSettingPage.switch2page(SettingsTabKey.safety)
+                  : () async {
+                      await mainSetBoolOption(kOptionEnablePrivacyMode, true);
+                      if (mounted) setState(() {});
+                    },
+          child: Text(viewOnly ? '去修改' : '开启'),
+        ),
+      ]),
+    );
+  }
+
+  Widget privacyNotice(BuildContext context) {
+    final enabled = !locked;
+    final block = screenLockBlock(
+      accessMode: bind.mainGetOptionSync(key: kOptionAccessMode),
+      enablePrivacyMode: bind.mainGetOptionSync(key: kOptionEnablePrivacyMode),
+    );
+    return _Card(title: 'Lock this screen during remote control', children: [
+      _OptionCheckBox(context, 'Lock and show the text below when connected',
+          kOptionAutoPrivacyNotice,
+          enabled: enabled, update: (_) => setState(() {})),
+      if (block != ScreenLockBlock.none &&
+          mainGetBoolOptionSync(kOptionAutoPrivacyNotice))
+        _blockedHint(block),
+      Padding(
+        padding:
+            const EdgeInsets.only(left: _kCheckBoxLeftMargin + 5, right: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _noticeController,
+              enabled: enabled,
+              minLines: 2,
+              maxLines: 4,
+              maxLength: 200,
+              decoration: InputDecoration(
+                hintText: translate('privacy-notice-default'),
+                counterText: '',
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              ),
+            ).workaroundFreezeLinuxMint(),
+            const SizedBox(height: 10),
+            Row(children: [
+              ElevatedButton(
+                onPressed: enabled
+                    ? () async {
+                        await bind.mainSetOption(
+                            key: kOptionPrivacyNoticeText,
+                            value: _noticeController.text.trim());
+                        showToast(translate('Successful'));
+                      }
+                    : null,
+                child: Text(translate('Save')),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton(
+                onPressed: () => bind.mainSetCommon(
+                    key: 'preview-privacy-notice',
+                    value: _noticeController.text),
+                child: Text(translate('Preview for 3 seconds')),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Text(
+              translate('privacy-notice-tip'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.color
+                      ?.withOpacity(0.6)),
+            ),
+          ],
+        ),
+      ),
+    ]);
   }
 }
 

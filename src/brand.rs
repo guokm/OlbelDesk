@@ -14,7 +14,7 @@ pub const BUNDLE_ID: &str = "com.olbel.desk";
 /// The version of this brand's releases: the upstream version, a dash, and our own count. Raise it
 /// for every package handed out, the update check compares it.
 #[cfg(feature = "flutter")]
-pub const RELEASE: &str = "1.5.5-4";
+pub const RELEASE: &str = "1.5.5-11";
 /// Shown to people.
 pub const DISPLAY_NAME: &str = "olbel Desk";
 /// Shown on a controlled computer in privacy mode unless its owner sets another text.

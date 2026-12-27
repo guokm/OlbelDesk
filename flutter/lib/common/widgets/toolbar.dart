@@ -878,11 +878,21 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
         onChanged: onChanged,
         actionId: kShortcutActionImageQualityBalanced),
     TRadioMenu<String>(
+        child: const Text('办公模式（文字清晰）'),
+        value: 'office',
+        groupValue: groupValue,
+        onChanged: onChanged),
+    TRadioMenu<String>(
         child: Text(translate('Optimize reaction time')),
         value: kRemoteImageQualityLow,
         groupValue: groupValue,
         onChanged: onChanged,
         actionId: kShortcutActionImageQualityLow),
+    TRadioMenu<String>(
+        child: const Text('原画优先'),
+        value: 'original',
+        groupValue: groupValue,
+        onChanged: onChanged),
     TRadioMenu<String>(
       child: Text(translate('Custom')),
       value: kRemoteImageQualityCustom,

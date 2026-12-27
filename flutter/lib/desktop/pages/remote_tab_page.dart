@@ -68,9 +68,22 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       ConnectionTypeState.init(peerId!);
       tabController.onSelected = (id) {
         final remotePage = tabController.widget(id);
+        final activeTabAudioOnly =
+            bind.mainGetLocalOption(key: 'olbel-active-tab-audio-only') == 'Y';
         if (remotePage is RemotePage) {
           final ffi = remotePage.ffi;
           bind.setCurSessionId(sessionId: ffi.sessionId);
+        }
+        for (final tab in tabController.state.value.tabs) {
+          final w = tabController.widget(tab.key);
+          if (w is RemotePage) {
+            final shouldFocusMute = activeTabAudioOnly && tab.key != id;
+            bind.sessionPeerOption(
+              sessionId: w.ffi.sessionId,
+              name: 'audio-focus-muted',
+              value: shouldFocusMute ? 'Y' : 'N',
+            );
+          }
         }
         WindowController.fromWindowId(params['windowId'])
             .setTitle(getWindowNameWithId(id));

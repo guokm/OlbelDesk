@@ -436,6 +436,13 @@ class InputModel {
     }
   }
 
+  bool get _canSendLiveInput {
+    final stage = parent.target?.ffiModel.connectionStage.value;
+    if (stage == null) return true;
+    return stage == SessionConnectionStage.connected ||
+        stage == SessionConnectionStage.networkFluctuating;
+  }
+
   void _flushPendingMouseMove() {
     final evt = _pendingMoveEvt;
     final pos = _pendingMoveOffset;
@@ -443,7 +450,7 @@ class InputModel {
     _pendingMoveEvt = null;
     _pendingMoveOffset = null;
     _pendingMoveEdgeScroll = false;
-    if (evt == null || pos == null) return;
+    if (evt == null || pos == null || !_canSendLiveInput) return;
     final evtToPeer = processEventToPeer(evt, pos, edgeScroll: edgeScroll);
     if (evtToPeer == null) return;
     final x = int.tryParse(evtToPeer['x']?.toString() ?? '');

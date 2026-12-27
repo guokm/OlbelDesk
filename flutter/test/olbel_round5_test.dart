@@ -45,6 +45,18 @@ void main() {
     expect(at(ShortcutPolicy.remote, false), 'Input source 1');
   });
 
+  test('Mac keyboard falls back to window input without both permissions', () {
+    for (final monitor in [false, true]) {
+      for (final control in [false, true]) {
+        String source(String requested) => effectiveMacInputSource(requested,
+            canMonitor: monitor, canControl: control);
+        expect(source('Input source 1'),
+            monitor && control ? 'Input source 1' : 'Input source 2');
+        expect(source('Input source 2'), 'Input source 2');
+      }
+    }
+  });
+
   test('the report names no device, server, person or key', () {
     final report = ErrorTranslator.buildDiagnosticInfo(
         title: 'Connection Error',
@@ -70,7 +82,7 @@ void main() {
     expect(d.connectSteps, isEmpty);
     d.stages = '{"dns":3,"signal":900,"peer":null,"relay":0,"login":700}';
     expect(d.connectSteps,
-        [('域名解析', 3), ('连接信令服务器', 900), ('建立中继和加密', 0), ('身份验证', 700)]);
+        [('域名解析', 3), ('连接信令服务器', 900), ('建立中继', 0), ('身份验证', 700)]);
     expect(d.reportLines.join('\n'), contains('未测到'));
     d.stages = 'broken';
     expect(d.connectSteps, isEmpty);

@@ -52,10 +52,17 @@ class Bench {
   Bench(this.handler);
 
   AdService service(
-      {bool enabled = true, String url = configUrl, String allowed = hosts}) {
+      {bool enabled = true,
+      String url = configUrl,
+      String allowed = hosts,
+      String builtin = ''}) {
     final s = AdService(
       settings:
-          AdSettings(enabled: enabled, configUrl: url, allowedHosts: allowed),
+          AdSettings(
+              enabled: enabled,
+              configUrl: url,
+              allowedHosts: allowed,
+              builtin: builtin),
       store: store,
       platform: 'macos',
       version: '1.5.5',
@@ -370,6 +377,66 @@ void main() {
       expect(b.store.files.keys, ['config.json']);
     });
 
+    group('built-in promotions', () {
+      final packed = base64Encode(utf8.encode(config([ad('packed')])));
+      String? shown(AdService s) => s.adFor(AdPlacement.sidebar)?.id;
+
+      test('are shown without a server, without any request', () async {
+        final b = Bench((_) async => json(config([ad('a')])));
+        final s = b.service(url: '', builtin: packed);
+        expect(s.isConfigured, isTrue);
+        await s.start();
+        expect(shown(s), 'packed');
+        expect(b.requests, isEmpty);
+        await s.dismiss(s.adFor(AdPlacement.sidebar)!);
+        expect(shown(s), isNull);
+        s.stop();
+        b.time = b.time.add(const Duration(days: 1));
+        expect(shown(s), isNull);
+      });
+
+      test('stay while the server has none, and give way to its own', () async {
+        var answer = http.Response('', 404);
+        final b = Bench((_) async => answer);
+        final s = b.service(builtin: packed);
+        await s.start();
+        expect(shown(s), 'packed');
+        answer = json(config([ad('remote')]));
+        await s.refresh();
+        expect(shown(s), 'remote');
+        answer = http.Response('', 404);
+        await s.refresh();
+        expect(shown(s), 'packed');
+      });
+
+      test('are hidden by the remote switch, also offline later', () async {
+        var online = true;
+        final b = Bench((_) async => online
+            ? json(config([], {'enabled': false}))
+            : throw const SocketException('offline'));
+        final s = b.service(builtin: packed);
+        await s.start();
+        expect(shown(s), isNull);
+        s.stop();
+        online = false;
+        final again = b.service(builtin: packed);
+        await again.start();
+        expect(shown(again), isNull);
+      });
+
+      test('need the switch and an allowed target', () {
+        final b = Bench((_) async => json(''));
+        expect(b.service(enabled: false, url: '', builtin: packed).isConfigured,
+            isFalse);
+        expect(
+            b.service(url: '', allowed: 'other.com', builtin: packed)
+                .isConfigured,
+            isFalse);
+        expect(b.service(url: '', builtin: 'e30=').isConfigured, isFalse);
+        expect(b.service(url: '', builtin: '%').isConfigured, isFalse);
+      });
+    });
+
     testWidgets('refreshes hourly and stops when stopped', (tester) async {
       final b = Bench((_) async => json(config([ad('a')])));
       final s = b.service();
@@ -425,7 +492,21 @@ void main() {
       await tester.pumpWidget(app(AdSidebar(service: s), height: 156));
       expect(tester.takeException(), isNull);
       expect(find.text('推广'), findsOneWidget);
-      await tester.pumpWidget(app(AdSidebar(service: s), height: 155));
+      expect(find.textContaining('说明'), findsOneWidget);
+      // A single line in small windows, still labelled and closable.
+      for (final h in [155.0, 52.0]) {
+        await tester.pumpWidget(app(AdSidebar(service: s), height: h));
+        expect(tester.takeException(), isNull);
+        expect(find.text('推广'), findsOneWidget);
+        expect(find.textContaining('标题'), findsOneWidget);
+        expect(find.textContaining('说明'), findsNothing);
+        expect(find.byTooltip('今天不再显示'), findsOneWidget);
+      }
+      await tester.tap(find.textContaining('标题'));
+      await tester.pump();
+      expect(b.opened, hasLength(1));
+      b.opened.clear();
+      await tester.pumpWidget(app(AdSidebar(service: s), height: 51));
       expect(find.text('推广'), findsNothing);
       await tester.pumpWidget(app(AdSidebar(service: s)));
       await tester.tap(find.textContaining('标题'));

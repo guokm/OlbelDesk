@@ -106,8 +106,11 @@ class FileModel {
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
     if (isDesktop) {
-      final again = TransferHistory.takeRequest(parent.target?.id ?? '');
-      if (again != null) await jobController.repeat(again);
+      final pending =
+          await TransferHistory.takeRequestsForPeer(parent.target?.id ?? '');
+      for (final again in pending) {
+        await jobController.repeat(again);
+      }
     }
   }
 
@@ -1452,22 +1455,41 @@ class JobController {
     jobTable.refresh();
   }
 
-  /// Transfers the files of a finished job again, asking about conflicts like the first time.
+  /// Transfers the files of a finished job again, preserving its hidden-file choice and
+  /// validating local upload sources before starting.
   Future<void> repeat(TransferRecord r) async {
-    final windows = r.download ? isWindows : r.remoteIsWindows;
+    final sourceIsWindows = r.download ? r.remoteIsWindows : isWindows;
+    final targetIsWindows = r.download ? isWindows : r.remoteIsWindows;
     final source = r.download ? r.remotePath : r.localPath;
     final target = r.download ? r.localPath : r.remotePath;
+    var totalSize = r.size;
+    if (!r.download) {
+      final check = checkUploadSource(r);
+      if (!check.exists) {
+        showToast(check.message ?? '原文件已不存在或被移动，无法重新传输');
+        return;
+      }
+      if (check.changed) {
+        showToast(check.message ?? '原文件已修改，将按当前内容重新传输');
+        if (check.currentSize != null) totalSize = check.currentSize!;
+      }
+    }
+    if (source.isEmpty || target.isEmpty) {
+      showToast('传输路径无效，无法重新传输');
+      return;
+    }
+    final baseName = PathUtil.split(source, sourceIsWindows).last;
     final id = JobController.jobID.next();
     jobTable.add(JobProgress()
       ..type = JobType.transfer
-      ..fileName = path.basename(source)
+      ..fileName = baseName
       ..jobName = source
       ..remote = r.remotePath
       ..to = r.localPath
-      ..targetIsWindows = windows
-      ..showHidden = true
+      ..targetIsWindows = targetIsWindows
+      ..showHidden = r.showHidden
       ..isDir = r.isDir
-      ..totalSize = r.size
+      ..totalSize = totalSize
       ..state = JobState.inProgress
       ..id = id
       ..isRemoteToLocal = r.download);
@@ -1478,7 +1500,7 @@ class JobController {
         path: source,
         to: target,
         fileNum: 0,
-        includeHidden: true,
+        includeHidden: r.showHidden,
         isRemote: r.download,
         isDir: r.isDir);
   }
@@ -1546,6 +1568,13 @@ class JobController {
   void _record(JobProgress job, TransferResult result) {
     if (isWeb || job.type != JobType.transfer || job.recorded) return;
     job.recorded = true;
+    int? srcSize;
+    int? srcMtimeMs;
+    if (!job.isRemoteToLocal && !job.isDir && job.to.isNotEmpty) {
+      final (s, m) = localFileSnapshot(job.to);
+      srcSize = s;
+      srcMtimeMs = m;
+    }
     TransferHistory.record(TransferRecord(
       time: DateTime.now(),
       peerId: peerId?.call() ?? '',
@@ -1556,6 +1585,9 @@ class JobController {
       isDir: job.isDir,
       remoteIsWindows:
           job.isRemoteToLocal ? false : job.targetIsWindows,
+      showHidden: job.showHidden,
+      sourceSize: srcSize,
+      sourceMtimeMs: srcMtimeMs,
       result: result,
     )).catchError((e) => debugPrint('Transfer history: $e'));
   }
@@ -2126,7 +2158,7 @@ class Entry {
   }
 }
 
-enum JobState { none, inProgress, done, error, paused }
+enum JobState { none, inProgress, done, error, paused, queued }
 
 extension JobStateDisplay on JobState {
   String display() {
@@ -2141,6 +2173,8 @@ extension JobStateDisplay on JobState {
         return translate("Error");
       case JobState.paused:
         return '已暂停';
+      case JobState.queued:
+        return '等待中';
     }
   }
 }

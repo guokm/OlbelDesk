@@ -38,6 +38,7 @@ pub type SessionID = uuid::Uuid;
 
 lazy_static::lazy_static! {
     static ref TEXTURE_RENDER_KEY: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
+    static ref OLBEL_LAUNCH_ID: String = uuid::Uuid::new_v4().to_string();
 }
 
 fn initialize(app_dir: &str, custom_client_config: &str) {
@@ -416,11 +417,8 @@ pub fn session_get_agent_control(session_id: SessionID) -> SyncReturn<String> {
     return SyncReturn(String::new());
 }
 
-pub fn session_handle_screenshot(
-    #[allow(unused_variables)] session_id: SessionID,
-    action: String,
-) -> String {
-    crate::client::screenshot::handle_screenshot(action)
+pub fn session_handle_screenshot(session_id: SessionID, action: String) -> String {
+    crate::client::screenshot::handle_screenshot_for(&session_id.to_string(), action)
 }
 
 pub fn session_is_multi_ui_session(session_id: SessionID) -> SyncReturn<bool> {
@@ -3100,6 +3098,8 @@ pub fn main_get_common(key: String) -> String {
         };
         #[cfg(not(target_os = "linux"))]
         return String::new();
+    } else if key == "olbel-launch-id" {
+        return OLBEL_LAUNCH_ID.clone();
     } else if key == "olbel-release" {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         return serde_json::json!({

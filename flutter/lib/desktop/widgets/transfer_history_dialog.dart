@@ -19,8 +19,20 @@ class _TransferHistoryDialogState extends State<TransferHistoryDialog> {
   late List<TransferRecord> records = widget.records ?? TransferHistory.load();
 
   Future<void> _again(TransferRecord r) async {
+    if (!r.download) {
+      final check = checkUploadSource(r);
+      if (!check.exists) {
+        showToast(check.message ?? '原文件已不存在或被移动，无法重新传输');
+        return;
+      }
+      if (check.changed) {
+        showToast(check.message ?? '原文件已修改，将按当前内容重新传输');
+      }
+    }
     // Unfinished jobs are kept by the peer's settings and appear there as paused.
-    if (r.result != TransferResult.unfinished) await TransferHistory.request(r);
+    if (r.result != TransferResult.unfinished) {
+      await TransferHistory.request(r);
+    }
     if (!mounted) return;
     connect(context, r.peerId, isFileTransfer: true);
     Navigator.pop(context);

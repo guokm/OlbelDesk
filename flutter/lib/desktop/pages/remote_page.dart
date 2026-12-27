@@ -1218,6 +1218,25 @@ class _RemotePageState extends State<RemotePage>
           stateGlobal.getInputSource(force: true);
           _syncMacOSKeyboardGrab(
               reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
+          // A toolbar popup can restore its previous focus after pointer down.
+          // Recheck once, without taking focus from a local editor or dialog.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_isMacOSKeyboardContextActive ||
+                !_cursorOverImage.value || _macOSInputSuppressed ||
+                _blockableOverlayState.middleBlocked.isTrue ||
+                _rawKeyFocusNode.hasPrimaryFocus) {
+              return;
+            }
+            final focus = FocusManager.instance.primaryFocus?.context;
+            if (focus != null &&
+                (focus.widget is EditableText ||
+                 focus.findAncestorWidgetOfExactType<EditableText>() != null)) {
+              return;
+            }
+            if (ModalRoute.of(context)?.isCurrent != true) return;
+            _macOSLocalFocusLost = false;
+            _syncMacOSKeyboardGrab(allowInactiveLifecycle: true);
+          });
         } else if (!_rawKeyFocusNode.hasFocus) {
           _rawKeyFocusNode.requestFocus();
         }

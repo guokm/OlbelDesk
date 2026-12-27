@@ -1134,19 +1134,17 @@ abstract class BasePeerCard extends StatelessWidget {
   MenuEntryBase<String> _unrememberPasswordAction(String id) {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
-        translate('Forget Password'),
+        '忘记已保存密码',
         style: style,
       ),
       proc: () async {
         bool succ = await gFFI.abModel.changePersonalHashPassword(id, '');
         await bind.mainForgetPassword(id: id);
-        if (succ) {
-          showToast(translate('Successful'));
+        if (succ || tab.index != PeerTabIndex.ab.index) {
+          showToast('已清除该设备的保存密码（保留设备记录）');
         } else {
-          if (tab.index == PeerTabIndex.ab.index) {
-            BotToast.showText(
-                contentColor: Colors.red, text: translate("Failed"));
-          }
+          BotToast.showText(
+              contentColor: Colors.red, text: translate("Failed"));
         }
       },
       padding: menuPadding,

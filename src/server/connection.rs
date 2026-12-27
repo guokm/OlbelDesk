@@ -3777,6 +3777,10 @@ impl Connection<'_> {
                             && self.file_transfer_enabled()
                         {
                             let mut out_msgs = vec![];
+                            let clip = crate::clipboard_file::fit_request_to_peer(
+                                clip,
+                                &self.lr.my_platform,
+                            );
 
                             #[cfg(target_os = "macos")]
                             if clipboard::platform::unix::macos::should_handle_msg(&clip) {
@@ -4309,7 +4313,7 @@ impl Connection<'_> {
                         if !self.disable_audio && self.voice_calling {
                             // Drop the audio sender previously.
                             drop(std::mem::replace(&mut self.audio_sender, None));
-                            self.audio_sender = Some(start_audio_thread());
+                            self.audio_sender = Some(start_audio_thread(Default::default()));
                             self.audio_sender
                                 .as_ref()
                                 .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
@@ -4436,6 +4440,39 @@ impl Connection<'_> {
                     // TODO: Maybe we can do a voice call from cm directly.
                 }
                 Some(message::Union::ScreenshotRequest(request)) => {
+                    // Reject unauthorized or privacy-blocked screenshot requests on the host itself.
+                    if !self.authorized {
+                        let mut response = ScreenshotResponse::new();
+                        response.sid = request.sid;
+                        response.msg = "Screenshot denied: unauthorized session.".to_owned();
+                        let mut msg_out = Message::new();
+                        msg_out.set_screenshot_response(response);
+                        self.send(msg_out).await;
+                        return true;
+                    }
+                    if Config::get_option("disable-screenshot") == "Y"
+                        || crate::get_builtin_option(keys::OPTION_HIDE_TOOLBAR_SCREENSHOT) == "Y"
+                    {
+                        let mut response = ScreenshotResponse::new();
+                        response.sid = request.sid;
+                        response.msg = "Screenshot is disabled on the remote device.".to_owned();
+                        let mut msg_out = Message::new();
+                        msg_out.set_screenshot_response(response);
+                        self.send(msg_out).await;
+                        return true;
+                    }
+                    if let Some(owner) = crate::privacy_mode::get_privacy_mode_conn_id() {
+                        if owner != self.inner.id() {
+                            let mut response = ScreenshotResponse::new();
+                            response.sid = request.sid;
+                            response.msg =
+                                "Screenshot blocked while privacy mode is active.".to_owned();
+                            let mut msg_out = Message::new();
+                            msg_out.set_screenshot_response(response);
+                            self.send(msg_out).await;
+                            return true;
+                        }
+                    }
                     // Requests are kept until their display is captured, so one that names no
                     // display would stay in the global map for the life of the process.
                     if request.display as usize
@@ -5768,6 +5805,11 @@ impl Connection<'_> {
             lock_screen().await;
             #[cfg(target_os = "linux")]
             privacy_mode::linux::wait_locked(self.inner.id()).await;
+        } else {
+            #[cfg(target_os = "macos")]
+            if lock && self.authorized && self.is_remote() && privacy_mode::macos::is_lock_after() {
+                self.lock_after_remote(reason).await;
+            }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
@@ -5782,6 +5824,31 @@ impl Connection<'_> {
         if let Some(mut mux) = self.port_forward_mux.take() {
             mux.close_all();
         }
+    }
+
+    /// Locks this computer as its owner asked for, unless someone still controls it by then.
+    #[cfg(target_os = "macos")]
+    async fn lock_after_remote(&self, reason: &str) {
+        let id = self.inner.id();
+        let delay = privacy_mode::macos::lock_after_delay(reason);
+        if delay.is_zero() {
+            if raii::AuthedConnID::others_control(id) {
+                return;
+            }
+            privacy_mode::macos::turn_off_before_lock(id);
+            lock_screen().await;
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if !raii::AuthedConnID::others_control(id)
+                && privacy_mode::macos::is_lock_after()
+                && !crate::platform::is_locked()
+            {
+                log::info!("#{id} did not come back, locking");
+                lock_screen().await;
+            }
+        });
     }
 
     // The `reason` should be consistent with `check_if_retry` if not empty
@@ -7420,6 +7487,16 @@ mod raii {
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
             c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
+        }
+
+        /// Whether a remote control connection other than `id` is there.
+        #[cfg(target_os = "macos")]
+        pub fn others_control(id: i32) -> bool {
+            AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.conn_id != id && c.conn_type == AuthConnType::Remote)
         }
 
         /// Whether a newer remote control connection of this session has replaced this one. A

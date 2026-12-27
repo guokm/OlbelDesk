@@ -74,6 +74,7 @@ class RustDeskMultiWindowManager {
   final List<int> _viewCameraWindows = List.empty(growable: true);
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
+  final Map<String, int> _lastLaunchAtMs = {};
 
   moveTabToNewWindow(int windowId, String peerId, String sessionId,
       WindowType windowType) async {
@@ -314,13 +315,27 @@ class RustDeskMultiWindowManager {
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
-      for (final windowId in windows) {
+    // Always check for an already open window/tab first so clicking an active device focuses it
+    // instead of spawning a duplicate connection.
+    for (final windowId in windows) {
+      try {
         if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
+                windowId, kWindowEventActiveSession, remoteId) ==
+            true) {
           return MultiWindowCallResult(windowId, null);
         }
+      } catch (_) {}
+    }
+
+    // 800ms debounce per (windowType, remoteId) for repeated clicks without an explicit sessionId.
+    if (sessionId == null) {
+      final debounceKey = '${type.name}:$remoteId';
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final lastMs = _lastLaunchAtMs[debounceKey];
+      if (lastMs != null && nowMs - lastMs >= 0 && nowMs - lastMs < 800) {
+        return MultiWindowCallResult(kInvalidWindowId, null);
       }
+      _lastLaunchAtMs[debounceKey] = nowMs;
     }
 
     return _newSession(openInTabs, type, methodName, remoteId, windows, msg);

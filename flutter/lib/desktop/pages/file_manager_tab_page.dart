@@ -10,6 +10,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/widgets/close_transfers_dialog.dart';
+import 'package:flutter_hbb/models/transfer_history.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -104,6 +105,79 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
               forceRelay: args['forceRelay'],
               connToken: args['connToken'],
             )));
+      } else if (call.method == kWindowEventActiveSession) {
+        final peerId = '${call.arguments ?? ''}';
+        if (peerId.isNotEmpty &&
+            tabController.state.value.tabs.any((t) => t.key == peerId)) {
+          _finishInBackground?.cancel();
+          _finishInBackground = null;
+          tabController.jumpToByKey(peerId);
+          windowOnTop(windowId());
+          return true;
+        }
+        return false;
+      } else if (call.method == kWindowEventFtGetJobs) {
+        final rows = <Map<String, dynamic>>[];
+        for (final id in _tabIds) {
+          if (!Get.isRegistered<FFI>(tag: 'ft_$id')) continue;
+          final jc = Get.find<FFI>(tag: 'ft_$id').fileModel.jobController;
+          for (final j in jc.jobTable) {
+            if (j.type != JobType.transfer) continue;
+            final pct = j.totalSize > 0
+                ? (j.finishedSize / j.totalSize).clamp(0.0, 1.0)
+                : 0.0;
+            rows.add({
+              'peerId': id,
+              'jobId': j.id,
+              'fileName': j.fileName,
+              'localPath': j.to,
+              'remotePath': j.remote,
+              'download': j.isRemoteToLocal,
+              'state': j.state.name,
+              'totalSize': j.totalSize,
+              'finishedSize': j.finishedSize,
+              'speed': j.speed,
+              'percent': pct,
+              'err': j.err,
+              'isDir': j.isDir,
+            });
+          }
+        }
+        return jsonEncode(rows);
+      } else if (call.method == kWindowEventFtJobAction) {
+        final args = jsonDecode(call.arguments) as Map;
+        final peerId = '${args['peerId'] ?? ''}';
+        final jobId = args['jobId'] is int ? args['jobId'] as int : -1;
+        final action = '${args['action'] ?? ''}';
+        if (peerId.isEmpty ||
+            jobId < 0 ||
+            !Get.isRegistered<FFI>(tag: 'ft_$peerId')) {
+          return false;
+        }
+        final jc = Get.find<FFI>(tag: 'ft_$peerId').fileModel.jobController;
+        switch (action) {
+          case 'pause':
+            await jc.pauseJob(jobId);
+            return true;
+          case 'resume':
+            jc.resumeJob(jobId);
+            return true;
+          case 'cancel':
+            await jc.cancelJob(jobId);
+            return true;
+          default:
+            return false;
+        }
+      } else if (call.method == kWindowEventFtRepeat) {
+        final args = jsonDecode(call.arguments) as Map;
+        final record = TransferRecord.fromJson(args);
+        if (record == null || !Get.isRegistered<FFI>(tag: 'ft_${record.peerId}')) {
+          return false;
+        }
+        final jc =
+            Get.find<FFI>(tag: 'ft_${record.peerId}').fileModel.jobController;
+        await jc.repeat(record);
+        return true;
       } else if (call.method == "onDestroy") {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {

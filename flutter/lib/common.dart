@@ -1787,6 +1787,8 @@ bool option2bool(String option, String value) {
   } else if (option.startsWith("allow-") ||
       option == kOptionStopService ||
       option == kOptionDirectServer ||
+      option == kOptionAutoPrivacyNotice ||
+      option == kOptionLockAfterRemote ||
       option == kOptionForceAlwaysRelay) {
     res = value == "Y";
   } else {
@@ -2204,6 +2206,13 @@ Future<Offset?> _adjustRestoreMainWindowOffset(
   }
 }
 
+/// Whether a saved main window is smaller than today's default. Those are given the default once.
+bool isBelowDefaultMainWindow(LastWindowPosition p) =>
+    p.isMaximized != true &&
+    p.isFullscreen != true &&
+    ((p.width ?? 0) < kMainWindowDefaultSize.width ||
+        (p.height ?? 0) < kMainWindowDefaultSize.height);
+
 /// Restore window position and size on start
 /// Note that windowId must be provided if it's subwindow
 //
@@ -2238,6 +2247,12 @@ Future<bool> restoreWindowPosition(WindowType type,
   pos ??= bind.getLocalFlutterOption(k: windowFramePrefix + type.name);
 
   var lpos = LastWindowPosition.loadFromString(pos);
+  if (isMacOS && type == WindowType.Main && !bind.isIncomingOnly()) {
+    if (bind.mainGetLocalOption(key: kOptionMainWindowEnlarged) != 'Y') {
+      await bind.mainSetLocalOption(key: kOptionMainWindowEnlarged, value: 'Y');
+      if (lpos != null && isBelowDefaultMainWindow(lpos)) lpos = null;
+    }
+  }
   if (lpos == null) {
     debugPrint("No window position saved, trying to center the window.");
     switch (type) {

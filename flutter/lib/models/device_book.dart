@@ -16,7 +16,9 @@ class DeviceBook {
 
   /// Device id to group name, for devices that are in one.
   Map<String, String> groups = {};
-  Set<String> pins = {};
+  /// Ordered list of pinned device IDs (first shown first).
+  List<String> pinOrder = [];
+  Set<String> get pins => pinOrder.toSet();
 
   /// Changes with every edit, for widgets to listen to.
   final RxString revision = '0'.obs;
@@ -30,7 +32,13 @@ class DeviceBook {
     }
     try {
       final raw = _read(_pinKey);
-      if (raw.isNotEmpty) pins = Set<String>.from(jsonDecode(raw));
+      if (raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as List;
+        pinOrder = [
+          for (final item in decoded)
+            if (item is String && item.isNotEmpty) item
+        ];
+      }
     } catch (e) {
       debugPrint('Cannot read device pins: ${e.runtimeType}');
     }
@@ -48,31 +56,66 @@ class DeviceBook {
   bool isPinned(String id) => pins.contains(id);
 
   Future<void> save(
-      {Map<String, String>? groups, Set<String>? pins}) async {
+      {Map<String, String>? groups, Set<String>? pins, List<String>? orderedPins}) async {
     if (groups != null) {
       this.groups = {
         for (final e in groups.entries)
           if (e.value.trim().isNotEmpty) e.key: e.value.trim()
       };
     }
-    if (pins != null) this.pins = Set.of(pins);
+    if (orderedPins != null) {
+      final seen = <String>{};
+      pinOrder = [
+        for (final id in orderedPins)
+          if (id.isNotEmpty && seen.add(id)) id
+      ];
+    } else if (pins != null) {
+      final kept = pinOrder.where(pins.contains).toList();
+      for (final id in pins) {
+        if (!kept.contains(id)) kept.add(id);
+      }
+      pinOrder = kept;
+    }
     revision.value = '${int.parse(revision.value) + 1}';
     if (groups != null) await _write(_groupKey, jsonEncode(this.groups));
-    if (pins != null) await _write(_pinKey, jsonEncode(this.pins.toList()));
+    if (pins != null || orderedPins != null) {
+      await _write(_pinKey, jsonEncode(pinOrder));
+    }
   }
 
   /// An empty [group] takes the devices out of theirs.
   Future<void> assign(Iterable<String> ids, String group) =>
       save(groups: {...groups, for (final id in ids) id: group});
 
-  Future<void> setPinned(String id, bool pinned) =>
-      save(pins: pinned ? {...pins, id} : ({...pins}..remove(id)));
+  Future<void> setPinned(String id, bool pinned) => save(
+      orderedPins: pinned
+          ? (pinOrder.contains(id) ? pinOrder : [...pinOrder, id])
+          : pinOrder.where((p) => p != id).toList());
 
-  /// Pinned devices first, otherwise unchanged.
-  List<Peer> pinnedFirst(List<Peer> peers) => [
-        ...peers.where((p) => pins.contains(p.id)),
-        ...peers.where((p) => !pins.contains(p.id)),
-      ];
+  /// Moves a pinned device left/up (`delta < 0`) or right/down (`delta > 0`).
+  Future<void> movePin(String id, int delta) async {
+    final idx = pinOrder.indexOf(id);
+    if (idx == -1) return;
+    final target = (idx + delta).clamp(0, pinOrder.length - 1);
+    if (target == idx) return;
+    final next = List<String>.from(pinOrder);
+    final item = next.removeAt(idx);
+    next.insert(target, item);
+    await save(orderedPins: next);
+  }
+
+  /// Pinned devices first in custom order, otherwise unchanged.
+  List<Peer> pinnedFirst(List<Peer> peers) {
+    final orderIndex = {
+      for (var i = 0; i < pinOrder.length; i++) pinOrder[i]: i
+    };
+    final pinned = peers.where((p) => orderIndex.containsKey(p.id)).toList()
+      ..sort((a, b) => orderIndex[a.id]!.compareTo(orderIndex[b.id]!));
+    return [
+      ...pinned,
+      ...peers.where((p) => !orderIndex.containsKey(p.id)),
+    ];
+  }
 }
 
 /// Renaming to an existing name merges the two groups.

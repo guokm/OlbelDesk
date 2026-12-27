@@ -26,7 +26,10 @@ import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
+import 'package:flutter_hbb/models/connection_history.dart';
+import 'package:flutter_hbb/models/session_recovery.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
+import 'package:flutter_hbb/models/transfer_history.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
@@ -192,6 +195,7 @@ class FfiModel with ChangeNotifier {
   int _reconnectEpoch = 0;
   bool _userCancelledReconnect = false;
   bool _hasReceivedFirstFrame = false;
+  bool everConnected = false;
   bool get hasReceivedFirstFrame => _hasReceivedFirstFrame;
   final Rx<SessionConnectionStage> connectionStage =
       SessionConnectionStage.connecting.obs;
@@ -525,6 +529,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        everConnected = true;
         cancelReconnectTimer();
         _reconnectAttempts = 0;
         reconnectAttemptDisplay.value = 0;
@@ -718,13 +723,37 @@ class FfiModel with ChangeNotifier {
             if (res.isNotEmpty) {
               msgBox(sessionId, 'custom-nook-nocancel-hasclose-error',
                   'Take screenshot', res, '', dialogManager);
+            } else {
+              bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
+              dialogManager.show(
+                (setState, close, ctx) => CustomAlertDialog(
+                  title: const Text('截图已保存'),
+                  content: Text(outputFile,
+                      maxLines: 3, overflow: TextOverflow.ellipsis),
+                  actions: [
+                    dialogButton('打开所在文件夹', isOutline: true, onPressed: () {
+                      revealLocalPath(outputFile);
+                      close();
+                    }),
+                    dialogButton('确定', onPressed: close),
+                  ],
+                  onCancel: close,
+                ),
+                tag: 'olbel-screenshot-saved',
+              );
             }
           }
         });
       }
 
-      copyToClipboard() {
-        bind.sessionHandleScreenshot(sessionId: sessionId, action: '1');
+      copyToClipboard() async {
+        final res = await bind.sessionHandleScreenshot(
+            sessionId: sessionId, action: '1');
+        if (res.isNotEmpty) {
+          showToast('复制截图失败：$res');
+        } else {
+          showToast('已复制截图到剪贴板');
+        }
         close();
       }
 
@@ -1133,20 +1162,20 @@ class FfiModel with ChangeNotifier {
       enterUserLoginAndPasswordDialog(
           sessionId, dialogManager, 'terminal-admin-login-tip');
     } else if (type == 'restarting') {
-      // Treat restart messages as reconnect control events. Rust still sends
-      // title/text for legacy UI and translation reuse; Flutter keeps the last
-      // frame briefly, then shows the Connecting overlay.
+      // Unify restart reconnect through the single epoch-guarded timer state.
       if (_restartReconnectDelayTimer == null) {
+        cancelReconnectTimer();
+        final epoch = _reconnectEpoch;
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
-        // Retry once more after the silent window so restart reconnect attempts
-        // are spaced by the empirical short cadence instead of only updating UI.
         _restartReconnectDelayTimer =
             Timer(Duration(seconds: _restartReconnectSilentDelaySecs), () {
           _restartReconnectDelayTimer = null;
-          if (parent.target?.closed == true) {
+          if (epoch != _reconnectEpoch ||
+              _userCancelledReconnect ||
+              parent.target?.closed == true) {
             return;
           }
           reconnect(dialogManager, sessionId, false);
@@ -1366,6 +1395,8 @@ class FfiModel with ChangeNotifier {
         : SessionConnectionStage.connecting;
     parent.target?.qualityMonitorModel.resetSamples();
     noteConnectStarted();
+    // Re-arm first-frame callback so firstRenderMs is measured again after reconnect.
+    waitForFirstImage.value = true;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -2253,8 +2284,9 @@ class ImageModel with ChangeNotifier {
       await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
+    } finally {
+      platformFFI.nextRgba(sessionId, display);
     }
-    platformFFI.nextRgba(sessionId, display);
   }
 
   // web only: image already created from a decoded WebCodecs frame
@@ -4249,12 +4281,13 @@ class QualityMonitorData {
     if (stages.isEmpty) return const [];
     try {
       final m = jsonDecode(stages) as Map;
+      final hit = m['relay_head_start_hit'] == true;
       return [
-        for (final (key, label) in const [
+        for (final (key, label) in [
           ('dns', '域名解析'),
-          ('signal', '连接信令服务器'),
+          ('signal', m['parallel'] == true ? '连接信令（与中继并行）' : '连接信令服务器'),
           ('peer', '等待对方响应'),
-          ('relay', '建立中继和加密'),
+          ('relay', hit ? '建立中继（命中预连接）' : '建立中继'),
           ('login', '身份验证'),
         ])
           if (m[key] is int) (label, m[key] as int)
@@ -4494,6 +4527,7 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  int? _connStartedAtMs;
   StreamSubscription<EventToUI>? _eventSub;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
@@ -4589,6 +4623,8 @@ class FFI {
     String loginMethod = '',
   }) {
     ffiModel.noteConnectStarted();
+    _connStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+    ffiModel.everConnected = false;
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4610,6 +4646,9 @@ class FFI {
     } else {
       chatModel.resetClientMode();
       connType = ConnType.defaultConn;
+      if (isDesktop && tabWindowId == null) {
+        SessionRecovery.markActive(id);
+      }
       canvasModel.id = id;
       imageModel.id = id;
       cursorModel.peerId = id;
@@ -4841,6 +4880,29 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    if (isDesktop &&
+        closeSession &&
+        connType == ConnType.defaultConn &&
+        id.isNotEmpty) {
+      unawaited(SessionRecovery.markClosed(id));
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final startMs = _connStartedAtMs ?? nowMs;
+      final durationSec = ((nowMs - startMs) ~/ 1000).clamp(0, 86400 * 365);
+      final reason = ffiModel.stageReason.value;
+      unawaited(ConnectionHistory.record(ConnectionRecord(
+        peerId: id,
+        alias: ffiModel.pi.hostname,
+        startedAtMs: startMs,
+        endedAtMs: nowMs,
+        durationSec: durationSec,
+        result: ffiModel.everConnected
+            ? ConnectionOutcome.connected
+            : (reason.contains('取消')
+                ? ConnectionOutcome.cancelled
+                : ConnectionOutcome.failed),
+        disconnectReason: reason,
+      )));
+    }
     _eventSub?.cancel();
     _eventSub = null;
     if (isWeb) {

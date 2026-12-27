@@ -263,6 +263,31 @@ pub fn is_file_data_request(msg: &Cliprdr) -> bool {
     )
 }
 
+/// The most a Mac is given for one request. It asks for 4 MiB and gives up when they are not there
+/// within five seconds, which a slow relay cannot do. It goes on from what it got. Others may take
+/// a short answer for the end of the file, so they get what they ask for.
+#[cfg(feature = "unix-file-copy-paste")]
+const MAC_MAX_RANGE: i32 = 1 << 20;
+
+/// Shortens a request for file contents from a Mac to [`MAC_MAX_RANGE`].
+#[cfg(feature = "unix-file-copy-paste")]
+pub fn fit_request_to_peer(mut clip: ClipboardFile, peer_platform: &str) -> ClipboardFile {
+    if let ClipboardFile::FileContentsRequest {
+        dw_flags: 0x2,
+        cb_requested,
+        ..
+    } = &mut clip
+    {
+        // Negative stands for 2 GiB and more.
+        if peer_platform == crate::common::PLATFORM_MACOS
+            && !(0..=MAC_MAX_RANGE).contains(cb_requested)
+        {
+            *cb_requested = MAC_MAX_RANGE;
+        }
+    }
+    clip
+}
+
 #[cfg(feature = "unix-file-copy-paste")]
 pub mod unix_file_clip {
     use super::*;
@@ -489,6 +514,35 @@ mod tests {
             Some(message::Union::Cliprdr(msg)) => is_file_data_request(&msg),
             _ => false,
         }
+    }
+
+    #[cfg(feature = "unix-file-copy-paste")]
+    #[test]
+    fn only_macs_get_shorter_file_blocks() {
+        let asked = |dw_flags, cb_requested, platform: &str| {
+            let request = ClipboardFile::FileContentsRequest {
+                stream_id: 3,
+                list_index: 3,
+                dw_flags,
+                n_position_low: 7,
+                n_position_high: 0,
+                cb_requested,
+                have_clip_data_id: true,
+                clip_data_id: 5,
+            };
+            match fit_request_to_peer(request, platform) {
+                ClipboardFile::FileContentsRequest { cb_requested, n_position_low: 7, .. } => {
+                    cb_requested
+                }
+                _ => panic!("another message"),
+            }
+        };
+        assert_eq!(asked(2, 4 << 20, "Mac OS"), 1 << 20);
+        assert_eq!(asked(2, -1, "Mac OS"), 1 << 20);
+        assert_eq!(asked(2, 100, "Mac OS"), 100);
+        assert_eq!(asked(1, 4 << 20, "Mac OS"), 4 << 20);
+        assert_eq!(asked(2, 4 << 20, "Windows"), 4 << 20);
+        assert_eq!(asked(2, 4 << 20, "Linux"), 4 << 20);
     }
 
     #[test]

@@ -159,3 +159,38 @@ fn playback_contention_preserves_queued_audio_and_recovers_after_release() {
     assert_eq!(&output[samples - CHANNELS..], &OPPOSITE_ACTIVE_FRAME);
     assert_eq!(buffer.lock().unwrap().occupied_len(), 0);
 }
+
+#[test]
+fn session_audio_gain_scales_mutes_and_respects_focus_mute() {
+    use super::SessionAudioGain;
+    let gain = Arc::new(SessionAudioGain::default());
+    gain.set_volume_pct(50);
+    assert!((gain.effective_gain() - 0.5).abs() < 1e-4);
+
+    // Push enough frames past the 5ms declick ramp so steady-state gain is exact.
+    let total = (TRANSITION_FRAMES + 10) * CHANNELS;
+    let buffer = Arc::new(Mutex::new(ringbuf::HeapRb::new(total)));
+    let generation = Arc::new(super::AtomicUsize::new(0));
+    let config = AudioPlaybackConfig {
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS,
+    };
+    let mut writer = AudioPlaybackWriter::new(config, buffer.clone(), generation)
+        .unwrap()
+        .with_gain(gain.clone());
+    let mut buf = buffer.lock().unwrap();
+    for _ in 0..(TRANSITION_FRAMES + 10) {
+        buf.push_slice(&[0.8, -0.8]);
+    }
+    drop(buf);
+    let mut output = vec![0.0_f32; total];
+    writer.write_output(&mut output);
+    assert!((output[total - 2] - 0.4).abs() < 1e-3);
+    assert!((output[total - 1] + 0.4).abs() < 1e-3);
+
+    gain.set_focus_muted(true);
+    assert_eq!(gain.effective_gain(), 0.0);
+    gain.set_focus_muted(false);
+    gain.set_muted(true);
+    assert_eq!(gain.effective_gain(), 0.0);
+}

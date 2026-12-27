@@ -23,7 +23,7 @@ use std::{
 const RECV_RETRY_TIMES: usize = 3;
 
 const DOWNLOAD_EXTENSION: &str = "rddownload";
-const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_millis(5_000);
+const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn create_new_file(path: impl AsRef<Path>) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
@@ -782,6 +782,36 @@ mod tests {
         assert!(task.progress.error.is_none());
         assert!(!download_path.exists());
         assert_eq!(std::fs::read(target.join("small.txt")).unwrap(), data);
+    }
+
+    #[test]
+    fn continues_from_answers_shorter_than_asked() {
+        let (_temp, target, _) = test_directories();
+        let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        let files = vec![
+            file_description("a.bin", FileType::File, data.len() as u64),
+            file_description("b.bin", FileType::File, 3),
+        ];
+        let mut task = paste_task_handle(target.clone(), files);
+        task.update_next(0).unwrap();
+        let mut answers = 0;
+        while !task.is_finished() {
+            let (stream_id, offset) = (task.progress.list_index, task.progress.offset as usize);
+            let source: &[u8] = if stream_id == 0 { &data } else { b"end" };
+            let end = source.len().min(offset + (1 << 20));
+            task.handle_file_contents_response(FileContentsResponse {
+                conn_id: 0,
+                msg_flags: 1,
+                stream_id,
+                requested_data: source[offset..end].to_vec(),
+            })
+            .unwrap();
+            answers += 1;
+        }
+        assert_eq!(answers, 6);
+        assert!(task.progress.error.is_none());
+        assert!(std::fs::read(target.join("a.bin")).unwrap() == data);
+        assert_eq!(std::fs::read(target.join("b.bin")).unwrap(), b"end");
     }
 
     #[test]

@@ -12,6 +12,19 @@ const _mainFrame =
     '{"width":800.0,"height":600.0,"offsetWidth":100.0,"offsetHeight":-758.0,"isMaximized":false,"isFullscreen":false}';
 
 class _Binding extends Fake implements RustdeskImpl {
+  final Map<String, String> options;
+  _Binding(this.options);
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      options[key] ?? '';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    options[key] = value;
+  }
+
   @override
   String mainGetEnv({required String key, dynamic hint}) => '';
 
@@ -29,7 +42,7 @@ class _Binding extends Fake implements RustdeskImpl {
 void main() {
   testWidgets('main window reopens on a display above the primary one',
       (tester) async {
-    platformFFI.setBindingForTesting(_Binding());
+    platformFFI.setBindingForTesting(_Binding({kOptionMainWindowEnlarged: 'Y'}));
     final messenger = tester.binding.defaultBinaryMessenger;
     const windowChannel = MethodChannel('window_manager');
     const screenChannel = MethodChannel('flutter/windowsize');
@@ -60,6 +73,14 @@ void main() {
 
     await restoreWindowPosition(WindowType.Main);
 
+    expect(positions, [const Offset(100, -758)]);
+
+    // The first start with the larger default leaves a small window at that default, once.
+    positions.clear();
+    platformFFI.setBindingForTesting(_Binding({}));
+    await restoreWindowPosition(WindowType.Main);
+    expect(positions, isEmpty);
+    await restoreWindowPosition(WindowType.Main);
     expect(positions, [const Offset(100, -758)]);
   }, skip: !isMacOS);
 }

@@ -12,6 +12,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 List<Peer> mergeAutocompletePeers({
   Iterable<Peer> addressBookPeers = const [],
   Iterable<Peer> groupPeers = const [],
+  Iterable<Peer> favoritePeers = const [],
   Iterable<Peer> lanPeers = const [],
   Iterable<Peer> recentPeers = const [],
   Iterable<String> restRecentPeerIds = const [],
@@ -34,6 +35,9 @@ List<Peer> mergeAutocompletePeers({
     addPeer(peer);
   }
   for (final peer in groupPeers) {
+    addPeer(peer);
+  }
+  for (final peer in favoritePeers) {
     addPeer(peer);
   }
   for (final peer in lanPeers) {
@@ -182,6 +186,7 @@ class AllPeersLoader {
     peers = mergeAutocompletePeers(
       addressBookPeers: gFFI.abModel.allPeers(),
       groupPeers: gFFI.groupModel.peers,
+      favoritePeers: gFFI.favoritePeersModel.peers,
       lanPeers: gFFI.lanPeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       restRecentPeerIds: gFFI.recentPeersModel.restPeerIds,

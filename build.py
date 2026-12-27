@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import base64
+import json
 import os
 import glob
 import contextlib
@@ -849,6 +851,10 @@ def brand_dart_defines():
         if not re.fullmatch(r"[A-Za-z0-9:/.,_*?&=%~+-]+", value):
             raise Exception(f'{name} has unexpected characters')
         out += f" '--dart-define={name}={value}'"
+    if os.path.exists('brand.local.ads.json'):
+        with open('brand.local.ads.json', encoding='utf-8') as f:
+            ads = json.dumps(json.load(f), ensure_ascii=False, separators=(',', ':'))
+        out += f" '--dart-define=OLBEL_ADS_BUILTIN={base64.b64encode(ads.encode()).decode()}'"
     return out
 
 

@@ -55,13 +55,27 @@ class MainFlutterWindow: NSWindow {
         )
     }
 
+    /// The size of a window that was never resized, centred. Smaller on small screens.
+    /// Keep in step with kMainWindowDefaultSize.
+    private static func defaultFrame(on screen: NSScreen?) -> NSRect? {
+        guard let area = screen?.visibleFrame else {
+            return nil
+        }
+        let width = min(1200, area.width * 0.95).rounded()
+        let height = min(760, area.height * 0.95).rounded()
+        return NSRect(x: (area.midX - width / 2).rounded(), y: (area.midY - height / 2).rounded(),
+                      width: width, height: height)
+    }
+
     override func awakeFromNib() {
         rustdesk_core_main();
         _ = MainFlutterWindow.fullscreenObserver
         let flutterViewController = FlutterViewController.init()
-        let windowFrame = self.frame
+        let windowFrame = MainFlutterWindow.defaultFrame(on: self.screen ?? NSScreen.main) ?? self.frame
         self.contentViewController = flutterViewController
         self.setFrame(windowFrame, display: true)
+        // The sidebar stays complete down to this size.
+        self.minSize = NSSize(width: 750, height: 480)
         // register self method handler
         let registrar = flutterViewController.registrar(forPlugin: "RustDeskPlugin")
         setMethodHandler(registrar: registrar)

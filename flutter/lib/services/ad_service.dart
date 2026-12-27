@@ -8,21 +8,28 @@ import 'package:flutter_hbb/models/ad_model.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
-/// Build-time settings, see docs/advertising.md. Promotions are off unless all of them are given.
+/// Build-time settings, see docs/advertising.md. Promotions are off unless [enabled], with
+/// [allowedHosts] and at least one of [configUrl] and [builtin].
 class AdSettings {
   final bool enabled;
   final String configUrl;
   final String allowedHosts;
 
+  /// A configuration packed into the app, as base64 of its JSON. Text only, no images. Shown
+  /// while the one at [configUrl] is not there; a valid one from there always wins.
+  final String builtin;
+
   const AdSettings(
       {required this.enabled,
       required this.configUrl,
-      required this.allowedHosts});
+      required this.allowedHosts,
+      this.builtin = ''});
 
   static const fromEnvironment = AdSettings(
     enabled: bool.fromEnvironment('OLBEL_ADS_ENABLED'),
     configUrl: String.fromEnvironment('OLBEL_ADS_CONFIG_URL'),
     allowedHosts: String.fromEnvironment('OLBEL_ADS_ALLOWED_HOSTS'),
+    builtin: String.fromEnvironment('OLBEL_ADS_BUILTIN'),
   );
 }
 
@@ -109,7 +116,11 @@ class AdService extends ChangeNotifier {
   final AdUrlPolicy policy;
   final Uri? configUrl;
 
+  final AdConfig? _builtin;
   AdConfig? _config;
+
+  /// What counts now. A downloaded configuration that says "off" hides the built-in one too.
+  AdConfig? get _current => _config ?? _builtin;
   final _images = <String, Uint8List>{};
   Map<String, String> _dismissed = {};
   Timer? _refreshTimer;
@@ -132,14 +143,30 @@ class AdService extends ChangeNotifier {
         configUrl = settings.enabled
             ? AdUrlPolicy.fromList(settings.allowedHosts)
                 .check(settings.configUrl)
+            : null,
+        _builtin = settings.enabled
+            ? _parseBuiltin(
+                settings.builtin, AdUrlPolicy.fromList(settings.allowedHosts))
             : null;
+
+  static AdConfig? _parseBuiltin(String source, AdUrlPolicy policy) {
+    if (source.isEmpty) return null;
+    try {
+      final config =
+          AdConfig.parse(utf8.decode(base64Decode(source)), policy);
+      return config.enabled && config.ads.isNotEmpty ? config : null;
+    } on FormatException catch (e) {
+      debugPrint('Promotions: built-in configuration rejected: ${e.message}');
+      return null;
+    }
+  }
 
   static http.Client _defaultClient() => IOClient(HttpClient()
     ..connectionTimeout = requestTimeout
     ..userAgent = 'olbel-desk');
 
   /// Whether this build can show promotions at all.
-  bool get isConfigured => configUrl != null;
+  bool get isConfigured => configUrl != null || _builtin != null;
   bool get isRunning => _running;
 
   /// Shows the cached promotions, then keeps them up to date until [stop].
@@ -152,7 +179,8 @@ class AdService extends ChangeNotifier {
       debugPrint('Promotions: cache unusable: $e');
     }
     if (!_running) return;
-    await refresh();
+    if (_builtin != null) _changed();
+    if (configUrl != null) await refresh();
   }
 
   /// Hides everything and stops all requests. The dismissals stay.
@@ -174,7 +202,7 @@ class AdService extends ChangeNotifier {
 
   /// The promotion to show in [placement], or null.
   Ad? adFor(AdPlacement placement) {
-    final config = _config;
+    final config = _current;
     if (!_running || config == null || !config.enabled) return null;
     final t = now();
     for (final ad in config.ads) {
@@ -233,15 +261,16 @@ class AdService extends ChangeNotifier {
       }
       if (!config.enabled || config.ads.isEmpty) {
         await _forget();
+        if (_builtin != null && _running) {
+          // Remembered, so that the built-in ones stay hidden after a restart without network.
+          _config = config;
+          _changed();
+          await _save(bytes);
+        }
       } else {
         _config = config;
         _changed();
-        await _guard(() => store.write(
-            _configFile,
-            utf8.encode(jsonEncode({
-              'saved_at': now().toUtc().toIso8601String(),
-              'config': utf8.decode(bytes),
-            }))));
+        await _save(bytes);
         await _loadImages(client, config);
       }
     } on FormatException catch (e) {
@@ -262,6 +291,13 @@ class AdService extends ChangeNotifier {
       }
     }
   }
+
+  Future<void> _save(Uint8List config) => _guard(() => store.write(
+      _configFile,
+      utf8.encode(jsonEncode({
+        'saved_at': now().toUtc().toIso8601String(),
+        'config': utf8.decode(config),
+      }))));
 
   /// GETs [url] within [requestTimeout] and [limit] bytes, checking every redirect itself.
   Future<Uint8List> _fetch(http.Client client, Uri url, int limit) =>
@@ -402,7 +438,11 @@ class AdService extends ChangeNotifier {
     }
     // Checked again: the allowed hosts may have changed with an update of the app.
     final config = AdConfig.parse(cache.$2, policy);
-    if (!_running || !config.enabled) return;
+    if (!_running) return;
+    if (!config.enabled) {
+      if (_builtin != null) _config = config;
+      return;
+    }
     for (final ad in config.ads) {
       if (ad.image == null) continue;
       final bytes = await store.read(imageFileName('${ad.image}'));
@@ -443,7 +483,7 @@ class AdService extends ChangeNotifier {
   /// Wakes up when an ad starts or ends, or at midnight when dismissals expire.
   void _scheduleBoundary() {
     _boundaryTimer?.cancel();
-    final config = _config;
+    final config = _current;
     if (!_running || config == null) return;
     final t = now();
     final local = t.toLocal();

@@ -135,7 +135,12 @@ fn check() -> ResultType<()> {
 }
 
 fn is_newer(offered: &str, current: &str) -> bool {
-    get_version_number(offered) > get_version_number(current)
+    // Apart, as get_version_number gives 1.5.5-10 and 1.5.6 the same number.
+    let parts = |v: &str| {
+        let (version, count) = v.split_once('-').unwrap_or((v, "0"));
+        (get_version_number(version), count.parse::<u32>().unwrap_or(0))
+    };
+    parts(offered) > parts(current)
 }
 
 fn get(url: &str, limit: u64) -> ResultType<Vec<u8>> {
@@ -447,6 +452,9 @@ mod tests {
     fn offers_newer_versions_only() {
         assert!(is_newer("1.5.6", "1.5.5-4"));
         assert!(is_newer("1.5.5-5", "1.5.5-4"));
+        assert!(is_newer("1.5.5-10", "1.5.5-9"));
+        assert!(is_newer("1.5.6", "1.5.5-10"));
+        assert!(!is_newer("1.5.5-10", "1.5.6"));
         assert!(!is_newer("1.5.5-4", "1.5.5-4"));
         assert!(!is_newer("1.5.5", "1.5.5-4"));
         assert!(!is_newer("1.4.9", "1.5.5-4"));
@@ -474,6 +482,7 @@ mod tests {
     #[test]
     #[ignore = "needs OLBEL_TEST_RELEASE"]
     fn accepts_a_real_release_and_no_other() {
+        crate::brand::apply();
         let dir = PathBuf::from(std::env::var("OLBEL_TEST_RELEASE").unwrap());
         let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
         let key = STANDARD

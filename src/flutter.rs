@@ -282,6 +282,49 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    // Flutter borrows data through FFI. Only replace the pending buffer
+    // until Flutter releases the current frame, even if the desktop goes idle.
+    pending: Option<Vec<u8>>,
+}
+
+impl RgbaData {
+    fn offer(&mut self, frame: &mut Vec<u8>) -> bool {
+        if self.valid {
+            std::mem::swap(frame, self.pending.get_or_insert_with(Vec::new));
+            return false;
+        }
+        std::mem::swap(frame, &mut self.data);
+        self.valid = true;
+        true
+    }
+
+    fn advance(&mut self) -> bool {
+        if let Some(frame) = self.pending.take() {
+            self.data = frame;
+            true
+        } else {
+            self.valid = false;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn soft_render_keeps_last_update_without_overwriting_borrowed_pixels() {
+    let mut slot = RgbaData::default();
+    assert!(slot.offer(&mut vec![1]));
+    let borrowed = slot.data.as_ptr();
+    assert!(!slot.offer(&mut vec![2]));
+    assert!(!slot.offer(&mut vec![3]));
+    assert_eq!(slot.data.as_ptr(), borrowed);
+    assert_eq!(slot.data, [1]);
+    assert!(slot.advance());
+    assert!(slot.valid);
+    assert_eq!(slot.data, [3]);
+    assert!(!slot.advance());
+    assert!(!slot.valid);
+    assert!(slot.offer(&mut vec![4]));
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -1173,6 +1216,7 @@ impl InvokeUiSession for FlutterHandler {
     fn next_rgba(&self, _display: usize) {
         if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
             rgba_data.valid = false;
+            rgba_data.pending = None;
         }
     }
 
@@ -1263,25 +1307,14 @@ impl InvokeUiSession for FlutterHandler {
 impl FlutterHandler {
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
+        let notify = self.display_rgbas.write().unwrap()
+            .entry(display).or_default().offer(&mut rgba.raw);
+        if notify {
+            self.notify_rgba(display);
         }
-        drop(rgba_write_lock);
+    }
 
+    fn notify_rgba(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1308,9 +1341,7 @@ impl FlutterHandler {
         // 1. "display 1" will not send the event.
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
         if !is_sent {
-            if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
-                rgba_data.valid = false;
-            }
+            self.next_rgba(display);
         }
     }
 
@@ -1856,7 +1887,11 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
 
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        return s.ui_handler.next_rgba(display);
+        let notify = s.ui_handler.display_rgbas.write().unwrap()
+            .get_mut(&display).is_some_and(RgbaData::advance);
+        if notify {
+            s.ui_handler.notify_rgba(display);
+        }
     }
 }
 

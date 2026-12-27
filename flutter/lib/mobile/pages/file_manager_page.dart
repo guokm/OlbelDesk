@@ -655,6 +655,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           jobTable.last;
 
       switch (activeJob.state) {
+        case JobState.queued:
         case JobState.inProgress:
           return BottomSheetBody(
             leading: CircularProgressIndicator(),

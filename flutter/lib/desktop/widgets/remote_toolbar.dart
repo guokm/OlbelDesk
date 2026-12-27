@@ -466,6 +466,7 @@ class RemoteToolbar extends StatefulWidget {
 }
 
 class _RemoteToolbarState extends State<RemoteToolbar> {
+  final _videoRefreshClock = Stopwatch();
   late Debouncer<int> _debouncerHide;
   bool _isCursorOverImage = false;
   final _fraction = 0.65.obs;
@@ -890,12 +891,90 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         ),
       ));
     }
-    // Quick Quality Mode & Clipboard Direction menus.
+    // Quick Quality Mode, Audio, Screenshot, Reconnect & Clipboard Direction menus.
     toolbarItems.add(_ScaleMenu(ffi: widget.ffi));
-    toolbarItems.add(_QuickQualityMenu(ffi: widget.ffi));
-    if (widget.ffi.connType == ConnType.defaultConn) {
+    toolbarItems.add(_QuickQualityMenu(ffi: widget.ffi, id: widget.id));
+    if (!isWeb && widget.ffi.connType == ConnType.defaultConn) {
+      toolbarItems.add(_AudioControlMenu(ffi: widget.ffi));
+      if (bind.sessionGetCommonSync(
+                  sessionId: widget.ffi.sessionId,
+                  key: 'is_screenshot_supported',
+                  param: '') ==
+              'true' &&
+          bind.mainGetLocalOption(key: kOptionHideToolbarScreenshot) != 'Y') {
+        toolbarItems.add(Tooltip(
+          message: '远程截图（保存 PNG 或复制）',
+          child: SizedBox(
+            width: _ToolbarTheme.buttonSize,
+            height: _ToolbarTheme.buttonSize,
+            child: IconButton(
+              padding: EdgeInsets.zero,
+              splashRadius: 16,
+              icon: const Icon(Icons.camera_alt_outlined, size: 17),
+              onPressed: () {
+                final pi = widget.ffi.ffiModel.pi;
+                final display = pi.currentDisplay == kAllDisplayValue
+                    ? 0
+                    : pi.currentDisplay;
+                widget.ffi.ffiModel.timerScreenshot?.cancel();
+                widget.ffi.ffiModel.timerScreenshot =
+                    Timer(const Duration(seconds: 30), () {
+                  showToast('截图超时，请稍后重试');
+                });
+                bind.sessionTakeScreenshot(
+                    sessionId: widget.ffi.sessionId, display: display);
+                showToast('正在获取远程截图...');
+              },
+            ),
+          ),
+        ));
+      }
       toolbarItems.add(_ClipboardDirectionMenu(ffi: widget.ffi));
     }
+    if (widget.ffi.ffiModel.pi.displays.isNotEmpty) {
+      toolbarItems.add(Tooltip(
+        message: '刷新远程画面（保持连接）',
+        child: SizedBox.square(
+          dimension: _ToolbarTheme.buttonSize,
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            splashRadius: 16,
+            icon: const Icon(Icons.refresh_rounded, size: 17),
+            onPressed: () async {
+              if (_videoRefreshClock.isRunning &&
+                  _videoRefreshClock.elapsedMilliseconds < 3000) {
+                return;
+              }
+              _videoRefreshClock
+                ..reset()
+                ..start();
+              final ffi = widget.ffi;
+              try {
+                await sessionRefreshVideo(ffi.sessionId, ffi.ffiModel.pi);
+                if (mounted) showToast('已请求新画面，等待对端响应');
+              } catch (_) {
+                if (mounted) showToast('画面刷新请求失败，请重新连接');
+              }
+            },
+          ),
+        ),
+      ));
+    }
+    // One-click reconnect without closing the remote window.
+    toolbarItems.add(Tooltip(
+      message: '重新连接',
+      child: SizedBox(
+        width: _ToolbarTheme.buttonSize,
+        height: _ToolbarTheme.buttonSize,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          splashRadius: 16,
+          icon: const Icon(Icons.sync_rounded, size: 17),
+          onPressed: () => widget.ffi.ffiModel.reconnect(
+              widget.ffi.dialogManager, widget.ffi.sessionId, false),
+        ),
+      ),
+    ));
     // Live connection quality chip (opens Diagnostics dialog; compact icon when vertical).
     if (isHorizontal) {
       toolbarItems.add(_LiveQualityChip(ffi: widget.ffi));
@@ -4075,11 +4154,37 @@ class _ScaleMenu extends StatelessWidget {
 
 class _QuickQualityMenu extends StatelessWidget {
   final FFI ffi;
+  final String id;
 
-  const _QuickQualityMenu({required this.ffi});
+  const _QuickQualityMenu({required this.ffi, required this.id});
 
   @override
   Widget build(BuildContext context) {
+    final qm = ffi.qualityMonitorModel.data;
+    final current = qm.qualityMode ?? 'balanced';
+    final effectiveSummary = [
+      if (qm.codecFormat?.isNotEmpty == true) qm.codecFormat!,
+      if (qm.fpsLabel.isNotEmpty) qm.fpsLabel,
+      if (qm.serverFps?.isNotEmpty == true) '目标${qm.serverFps}fps',
+      if (qm.targetBitrate?.isNotEmpty == true) '${qm.targetBitrate}kbps',
+    ].join(' · ');
+
+    PopupMenuItem<String> item(String value, String label) => PopupMenuItem(
+          value: value,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 18,
+                child: current == value
+                    ? const Icon(Icons.check_rounded, size: 16)
+                    : null,
+              ),
+              Text(label),
+            ],
+          ),
+        );
+
     return Tooltip(
       message: '快速切换画质模式',
       child: PopupMenuButton<String>(
@@ -4088,24 +4193,221 @@ class _QuickQualityMenu extends StatelessWidget {
         onSelected: (value) async {
           await bind.sessionSetImageQuality(
               sessionId: ffi.sessionId, value: value);
+          if (value == 'custom') {
+            customImageQualityDialog(ffi.sessionId, id, ffi);
+            return;
+          }
           final label = switch (value) {
             'office' => '办公模式（文字清晰）',
             'low' => '流畅模式（低延迟）',
             'original' => '原画优先（需要较快的网络）',
             'best' => '高清模式（文字和画面最清楚）',
-            'custom' => '自定义模式',
-            _ => '均衡模式（自动调节）',
+            _ => '自动模式（均衡调节）',
           };
           showToast('已切换至$label');
         },
-        itemBuilder: (_) => const [
-          PopupMenuItem(value: 'balanced', child: Text('均衡模式（自动调节，推荐）')),
-          PopupMenuItem(value: 'office', child: Text('办公模式（文字清晰）')),
-          PopupMenuItem(value: 'low', child: Text('流畅模式（高帧率低延迟）')),
-          PopupMenuItem(value: 'best', child: Text('高清模式')),
-          PopupMenuItem(value: 'original', child: Text('原画优先（需要较快的网络）')),
-          PopupMenuItem(value: 'custom', child: Text('自定义（在显示设置里调整）')),
+        itemBuilder: (_) => [
+          if (effectiveSummary.isNotEmpty) ...[
+            PopupMenuItem<String>(
+              enabled: false,
+              height: 30,
+              child: Text(
+                '当前：$effectiveSummary',
+                style: const TextStyle(fontSize: 11),
+              ),
+            ),
+            const PopupMenuDivider(),
+          ],
+          item('balanced', '自动模式（均衡调节，推荐）'),
+          item('office', '办公模式（文字清晰）'),
+          item('low', '流畅模式（高帧率低延迟）'),
+          item('best', '高清模式'),
+          item('original', '原画优先（需要较快的网络）'),
+          item('custom', '自定义参数…'),
         ],
+      ),
+    );
+  }
+}
+
+class _AudioControlMenu extends StatefulWidget {
+  final FFI ffi;
+
+  const _AudioControlMenu({required this.ffi});
+
+  @override
+  State<_AudioControlMenu> createState() => _AudioControlMenuState();
+}
+
+class _AudioControlMenuState extends State<_AudioControlMenu> {
+  double _volume = 100;
+  bool _muted = false;
+  bool _activeTabOnly = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final volStr = await bind.sessionGetPeerOption(
+        sessionId: widget.ffi.sessionId, name: 'audio-volume');
+    final mutedStr = await bind.sessionGetPeerOption(
+        sessionId: widget.ffi.sessionId, name: 'audio-muted');
+    final tabOnly =
+        bind.mainGetLocalOption(key: 'olbel-active-tab-audio-only') == 'Y';
+    if (!mounted) return;
+    setState(() {
+      _volume = (double.tryParse(volStr) ?? 100).clamp(0, 100);
+      _muted = mutedStr == 'Y';
+      _activeTabOnly = tabOnly;
+    });
+  }
+
+  void _openAudioPopover(BuildContext context) {
+    final box = context.findRenderObject() as RenderBox?;
+    final origin = box?.localToGlobal(Offset.zero) ?? Offset.zero;
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.transparent,
+      builder: (ctx) => Stack(
+        children: [
+          Positioned(
+            left: (origin.dx - 110).clamp(12.0, double.infinity),
+            top: (origin.dy + 34).clamp(12.0, double.infinity),
+            child: Material(
+              elevation: 8,
+              borderRadius: BorderRadius.circular(10),
+              child: StatefulBuilder(
+                builder: (_, setInner) => Container(
+                  width: 260,
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Text('远程声音',
+                              style: TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w600)),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: () {
+                              final next = !_muted;
+                              setState(() => _muted = next);
+                              setInner(() {});
+                              bind.sessionPeerOption(
+                                sessionId: widget.ffi.sessionId,
+                                name: 'audio-muted',
+                                value: next ? 'Y' : 'N',
+                              );
+                            },
+                            icon: Icon(
+                              _muted
+                                  ? Icons.volume_off_rounded
+                                  : Icons.volume_up_rounded,
+                              size: 16,
+                            ),
+                            label: Text(_muted ? '已静音' : '静音',
+                                style: const TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          const Text('音量', style: TextStyle(fontSize: 12)),
+                          Expanded(
+                            child: Slider(
+                              min: 0,
+                              max: 100,
+                              divisions: 20,
+                              value: _muted ? 0 : _volume,
+                              onChanged: (v) {
+                                setState(() {
+                                  _volume = v;
+                                  if (v > 0 && _muted) _muted = false;
+                                });
+                                setInner(() {});
+                                bind.sessionPeerOption(
+                                  sessionId: widget.ffi.sessionId,
+                                  name: 'audio-volume',
+                                  value: '${v.round()}',
+                                );
+                                bind.sessionPeerOption(
+                                  sessionId: widget.ffi.sessionId,
+                                  name: 'audio-muted',
+                                  value: v <= 0 ? 'Y' : 'N',
+                                );
+                              },
+                            ),
+                          ),
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              '${(_muted ? 0 : _volume).round()}%',
+                              style: const TextStyle(fontSize: 11),
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
+                        ],
+                      ),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: _activeTabOnly,
+                        title: const Text('多会话时仅播放当前窗口',
+                            style: TextStyle(fontSize: 12)),
+                        onChanged: (v) {
+                          final next = v == true;
+                          setState(() => _activeTabOnly = next);
+                          setInner(() {});
+                          bind.mainSetLocalOption(
+                              key: 'olbel-active-tab-audio-only',
+                              value: next ? 'Y' : 'N');
+                          if (!next) {
+                            bind.sessionPeerOption(
+                              sessionId: widget.ffi.sessionId,
+                              name: 'audio-focus-muted',
+                              value: 'N',
+                            );
+                          }
+                        },
+                      ),
+                      const Text('仅调节当前会话，不改变本机系统音量。',
+                          style: TextStyle(fontSize: 11, color: Colors.grey)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: '远程声音与音量',
+      child: SizedBox(
+        width: _ToolbarTheme.buttonSize,
+        height: _ToolbarTheme.buttonSize,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          splashRadius: 16,
+          icon: Icon(
+            _muted || _volume <= 0
+                ? Icons.volume_off_rounded
+                : _volume < 50
+                    ? Icons.volume_down_rounded
+                    : Icons.volume_up_rounded,
+            size: 17,
+          ),
+          onPressed: () => _openAudioPopover(context),
+        ),
       ),
     );
   }
