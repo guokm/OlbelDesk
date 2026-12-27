@@ -68,6 +68,53 @@ lazy_static::lazy_static! {
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+    static ref GLOBAL_FAST_LANE: Arc<FastBucket> = Arc::new(FastBucket::new(
+        (TOTAL_BANDWIDTH.load(Ordering::SeqCst) / 10).max(FAST_LANE_PAIR_BPS),
+        FAST_LANE_GLOBAL_BURST_BITS,
+    ));
+}
+
+/// Non-blocking token bucket for tiny interactive frames (<= 1 KiB).
+/// When empty, small frames fall through to the normal rate limiters.
+struct FastBucket {
+    rate_bps: AtomicUsize,
+    burst_bits: usize,
+    state: std::sync::Mutex<(std::time::Instant, f64)>,
+}
+
+impl FastBucket {
+    fn new(rate_bps: usize, burst_bits: usize) -> Self {
+        Self {
+            rate_bps: AtomicUsize::new(rate_bps),
+            burst_bits,
+            state: std::sync::Mutex::new((std::time::Instant::now(), burst_bits as f64)),
+        }
+    }
+
+    fn set_rate_bps(&self, rate_bps: usize) {
+        self.rate_bps.store(rate_bps, Ordering::Relaxed);
+    }
+
+    fn try_take(&self, bits: usize) -> bool {
+        let rate = self.rate_bps.load(Ordering::Relaxed) as f64;
+        if rate <= 0.0 || bits > self.burst_bits {
+            return false;
+        }
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(guard.0).as_secs_f64();
+        guard.0 = now;
+        guard.1 = (guard.1 + elapsed * rate).min(self.burst_bits as f64);
+        if guard.1 >= bits as f64 {
+            guard.1 -= bits as f64;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
@@ -80,6 +127,12 @@ static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // i
 const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
 // Fixed at the handshake, so it is sized for the session a websocket leg carries once paired.
 const WS_BUFFER_SIZE: usize = 256 << 10;
+// Bounded interactive fast-lane for tiny frames (<= 1 KiB): preserves sub-ms mouse/key latency
+// while preventing small-packet floods from bypassing SINGLE_BANDWIDTH / TOTAL_BANDWIDTH / LIMIT_SPEED.
+const FAST_LANE_MAX_FRAME_BYTES: usize = 1024;
+const FAST_LANE_PAIR_BPS: usize = 512 * 1024; // 512 Kbit/s per pair
+const FAST_LANE_PAIR_BURST_BITS: usize = 64 * 1024 * 8; // 64 KiB burst
+const FAST_LANE_GLOBAL_BURST_BITS: usize = 256 * 1024 * 8; // 256 KiB shared burst
 // tungstenite's defaults, so lifting the bound restores the transport rather than widening it.
 const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 64 << 20;
 const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
@@ -321,7 +374,9 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 if let Ok(v) = v.parse::<f64>() {
                     if v > 0. {
                         TOTAL_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                        limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
+                        let tb = TOTAL_BANDWIDTH.load(Ordering::SeqCst);
+                        limiter.set_speed_limit(tb as _);
+                        GLOBAL_FAST_LANE.set_rate_bps((tb / 10).max(FAST_LANE_PAIR_BPS));
                     }
                 }
             } else {
@@ -593,6 +648,11 @@ async fn relay_ws_pair(
     let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
     let limiter = <Limiter>::new(sb);
     let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
+    let pair_fast = Arc::new(FastBucket::new(
+        (sb as usize / 8).min(FAST_LANE_PAIR_BPS).max(64 * 1024),
+        FAST_LANE_PAIR_BURST_BITS,
+    ));
+    let fast_debt_bits = Arc::new(AtomicUsize::new(0));
     let downgrade_threshold =
         (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize;
 
@@ -624,6 +684,8 @@ async fn relay_ws_pair(
         limiter: Limiter,
         blacklist_limiter: Limiter,
         total_limiter: Limiter,
+        pair_fast: Arc<FastBucket>,
+        fast_debt_bits: Arc<AtomicUsize>,
         start: std::time::Instant,
         last_active_ms: Arc<AtomicU64>,
         window_bits: Arc<AtomicUsize>,
@@ -637,15 +699,25 @@ async fn relay_ws_pair(
                 tungstenite::Message::Binary(bytes) => {
                     last_active_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                     let nb = bytes.len() * 8;
-                    // Never block tiny interactive input/control frames (<= 1 KiB) behind a bulk video
-                    // token-bucket wait; still count their bits in total_bits/window_bits/USAGE.
-                    if bytes.len() > 1024 {
-                        if blacked.load(Ordering::Relaxed) || downgrade.load(Ordering::Relaxed) {
-                            blacklist_limiter.consume(nb).await;
+                    let throttled =
+                        blacked.load(Ordering::Relaxed) || downgrade.load(Ordering::Relaxed);
+                    // Only let tiny interactive frames skip bulk token-bucket wait when not
+                    // blacklisted/downgraded AND both per-pair and global fast-lane budgets allow.
+                    // Excess small frames fall through to the normal limiters so floods cannot bypass caps.
+                    let used_fast_lane = !throttled
+                        && bytes.len() <= FAST_LANE_MAX_FRAME_BYTES
+                        && pair_fast.try_take(nb)
+                        && GLOBAL_FAST_LANE.try_take(nb);
+                    if used_fast_lane {
+                        fast_debt_bits.fetch_add(nb, Ordering::Relaxed);
+                    } else {
+                        let charge = nb + fast_debt_bits.swap(0, Ordering::Relaxed);
+                        if throttled {
+                            blacklist_limiter.consume(charge).await;
                         } else {
-                            limiter.consume(nb).await;
+                            limiter.consume(charge).await;
                         }
-                        total_limiter.consume(nb).await;
+                        total_limiter.consume(charge).await;
                     }
                     total_bits.fetch_add(nb, Ordering::Relaxed);
                     window_bits.fetch_add(nb, Ordering::Relaxed);
@@ -670,6 +742,8 @@ async fn relay_ws_pair(
         limiter.clone(),
         blacklist_limiter.clone(),
         total_limiter.clone(),
+        pair_fast.clone(),
+        fast_debt_bits.clone(),
         start,
         last_active_ms.clone(),
         window_bits.clone(),
@@ -683,6 +757,8 @@ async fn relay_ws_pair(
         limiter,
         blacklist_limiter,
         total_limiter,
+        pair_fast,
+        fast_debt_bits,
         start,
         last_active_ms.clone(),
         window_bits.clone(),
@@ -1216,5 +1292,19 @@ mod waiter_tests {
         assert!(peers.contains_key("pair"));
         expire_waiter(&mut peers, "pair", &current);
         assert!(!peers.contains_key("pair"));
+    }
+
+    #[test]
+    fn fast_bucket_allows_burst_then_enforces_cap() {
+        let bucket = FastBucket::new(512 * 1024, 8 * 1024 * 8);
+        let one_kb_bits = 1024 * 8;
+        let mut allowed = 0;
+        for _ in 0..32 {
+            if bucket.try_take(one_kb_bits) {
+                allowed += 1;
+            }
+        }
+        assert!(allowed >= 8 && allowed <= 10, "expected ~8 frames allowed in burst, got {allowed}");
+        assert!(!bucket.try_take(one_kb_bits), "excess small frames must fall through to limiter");
     }
 }
